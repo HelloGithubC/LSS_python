@@ -14,6 +14,7 @@ from time import perf_counter
 
 import numpy as np
 from LSS_python.xismu import XismuCovarianceIO
+from LSS_python.tpcf_mpi_cli import root_control
 
 from LSS_python.weight_token import (
     add_measurement_weight_arguments, resolve_measurement_weights,
@@ -40,8 +41,8 @@ def build_parser():
     parser.add_argument("--sbin", type=positive_int, default=150, help="Separation bins")
     parser.add_argument("--mubin", type=positive_int, default=120, help="Mu bins")
     parser.add_argument("--s_max", type=float, default=150., help="Maximum separation in Mpc/h")
-    parser.add_argument("--rr_filename", "-rr", default="RR_temp.pkl", help="Root's RR cache filename")
-    parser.add_argument("--tpcf_filename", "-tpcf", default="tpCF_temp.pkl", help="Output compact covariance sample filename")
+    parser.add_argument("--rr_filename", "-rr", required=True, help="Root's RR cache filename")
+    parser.add_argument("--tpcf_filename", "-tpcf", required=True, help="Output compact covariance sample filename")
     parser.add_argument("--correction", choices=("none", "mohammad21"), default=None,
                         help="Jackknife cross-pair correction (default: none; jk only)")
     parser.add_argument("--with_weight", "-ww", action="store_true", help="Use data marks (gn norm/rho by default) and existing random weights")
@@ -150,24 +151,14 @@ def main(argv=None):
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
     started = perf_counter()
-    state, control = None, None
-    if rank == 0:
-        try:
-            if args.verbose:
-                print_configuration(args, comm.Get_size())
-            state = prepare_run(args)
-            control = {"skip": state["skip"], "error": None}
-        except Exception as exc:
-            control = {"error": f"MPI input preparation failed: {type(exc).__name__}: {exc}"}
-    control = comm.bcast(control, root=0)
-    if control["error"]:
-        if rank == 0:
-            print(control["error"], file=sys.stderr, flush=True)
-        return 1
-    if control["skip"]:
-        if rank == 0:
-            print(control["skip"], flush=True)
-        return 0
+    def prepare():
+        if args.verbose:
+            print_configuration(args, comm.Get_size())
+        return prepare_run(args)
+
+    state, control, status = root_control(comm, prepare)
+    if status is not None:
+        return status
 
     import_error = None
     try:

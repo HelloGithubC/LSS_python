@@ -17,6 +17,7 @@ from .xismu import create_xismu_from_pairs
 from tqdm import tqdm
 import time
 import os
+import warnings
 import joblib
 
 def run_jaccknife_fftpower(data, boxsize, Nmesh, ngrids, nthreads=1, with_weights=False, with_values=False, dk=None, verbose=True):
@@ -319,6 +320,15 @@ def run_jackknife_tpCF(data, random, sedges, mubin, with_weight,
     )
 
 
+def _restore_zero_weight_components(components):
+    """Undo the all-zero weight fallback in historical weighted RR maps."""
+    return {
+        key: np.zeros(value.shape, dtype=np.float64)
+        if value is not None and value.dtype.kind in "iu" else value
+        for key, value in components.items()
+    }
+
+
 def _run_jackknife_tpCF(data, random, sedges, mubin, with_weight,
                          boxsize, ngrids, refine_factors=(2, 2, 1),
                          rr_filename=None, force_rr=False, nthreads=1,
@@ -396,6 +406,7 @@ def _run_jackknife_tpCF(data, random, sedges, mubin, with_weight,
     RR_internal = None
     RR_cross = None
     RR_full = None
+    rr_weighted = with_weight
 
     # Initialize muedges (will be extracted from RR_full or use default)
     computed_muedges = None
@@ -410,13 +421,20 @@ def _run_jackknife_tpCF(data, random, sedges, mubin, with_weight,
         # Load sedges and muedges from saved file
         saved_sedges = RR_full_dict.get('sedges', None)
         saved_muedges = RR_full_dict.get('muedges', None)
-        saved_with_weight = RR_full_dict.get('with_weight', with_weight)
+        rr_weighted = RR_full_dict.get('with_weight', with_weight)
+
+        if RR_full_dict.get('with_weight'):
+            # Historical weighted caches used integer npairs only when a
+            # component's entire weightavg array was zero.
+            RR_internal = _restore_zero_weight_components(RR_internal)
+            RR_cross = _restore_zero_weight_components(RR_cross)
         
         # Check if parameters match - give warning for with_weight difference, error for others
         if saved_sedges is None or saved_muedges is None:
             raise ValueError("Cached RR file is corrupted: missing sedges or muedges.")
             
-        if not (len(saved_sedges) == len(sedges) and np.allclose(saved_sedges, sedges)):
+        if ((saved_sedges[0] == 0.0) != (sedges[0] == 0.0)
+                or len(saved_sedges) != len(sedges) or not np.allclose(saved_sedges, sedges)):
             raise ValueError(f"Cached RR sedges do not match current sedges. "
                            f"Cache file may be from different configuration.")
             
@@ -427,9 +445,9 @@ def _run_jackknife_tpCF(data, random, sedges, mubin, with_weight,
                            f"Cache file may be from different configuration.")
         
         # Only give warning for with_weight difference (RR weight is usually 1 anyway)
-        if saved_with_weight != with_weight:
+        if rr_weighted != with_weight:
             if verbose:
-                print(f"Warning: loaded RR was computed with with_weight={saved_with_weight}, "
+                print(f"Warning: loaded RR was computed with with_weight={rr_weighted}, "
                       f"but current with_weight={with_weight}. Proceeding with cached result.")
         
         computed_muedges = saved_muedges
@@ -467,9 +485,9 @@ def _run_jackknife_tpCF(data, random, sedges, mubin, with_weight,
                 print(f"Saving RR results to {rr_filename}...")
             # Save only weighted npairs to reduce storage size
             RR_full_dict = {
-                'RR_internal': extract_npairs(RR_internal, with_weight),
-                'RR_cross': extract_npairs(RR_cross, with_weight),
-                'RR_full': extract_npairs(RR_full, with_weight),
+                'RR_internal': extract_npairs(RR_internal, with_weight, allow_zero_fallback=False),
+                'RR_cross': extract_npairs(RR_cross, with_weight, allow_zero_fallback=False),
+                'RR_full': RR_full,
                 'sedges': sedges,
                 'muedges': computed_muedges,
                 'with_weight': with_weight,
@@ -502,6 +520,7 @@ def _run_jackknife_tpCF(data, random, sedges, mubin, with_weight,
         DD_internal, DD_cross, DR_internal, DR_cross, RR_internal, RR_cross,
         data_list, random_list, sedges, mubin, with_weight,
         muedges=computed_muedges, correction=correction,
+        dd_weighted=with_weight, rr_weighted=rr_weighted,
     )
     
     if verbose:
@@ -516,10 +535,10 @@ def _run_jackknife_tpCF(data, random, sedges, mubin, with_weight,
             'xismu_full': xi_results['xismu_full'],
             'sedges': xi_results['sedges'],
             'muedges': xi_results['muedges'],
-            'DD_internal': extract_npairs(DD_internal, with_weight),
-            'DD_cross': extract_npairs(DD_cross, with_weight),
-            'DR_internal': extract_npairs(DR_internal, with_weight),
-            'DR_cross': extract_npairs(DR_cross, with_weight),
+            'DD_internal': extract_npairs(DD_internal, with_weight, allow_zero_fallback=False),
+            'DD_cross': extract_npairs(DD_cross, with_weight, allow_zero_fallback=False),
+            'DR_internal': extract_npairs(DR_internal, with_weight, allow_zero_fallback=False),
+            'DR_cross': extract_npairs(DR_cross, with_weight, allow_zero_fallback=False),
         }
         return xi_results_filtered
     else:
@@ -669,6 +688,8 @@ def _run_subsample_tpCF(data, random, sedges, mubin, with_weight,
     computed_muedges = None
     RR_result = None
     rr_from_cache = False
+    rr_weighted = with_weight
+    raw_self_pairs = True
 
     # Try to load RR from cache
     if rr_filename is not None and os.path.exists(rr_filename) and not force_rr:
@@ -680,14 +701,16 @@ def _run_subsample_tpCF(data, random, sedges, mubin, with_weight,
         # Load sedges and muedges from saved file
         saved_sedges = RR_cache_dict.get('sedges', None)
         saved_muedges = RR_cache_dict.get('muedges', None)
-        saved_with_weight = RR_cache_dict.get('with_weight', with_weight)
+        rr_weighted = RR_cache_dict.get('with_weight', with_weight)
+        raw_self_pairs = RR_cache_dict.get('raw_self_pairs', False)
         saved_sub_boxsize = RR_cache_dict.get('sub_boxsize', None)
         
         # Check if parameters match
         if saved_sedges is None or saved_muedges is None:
             raise ValueError("Cached RR file is corrupted: missing sedges or muedges.")
             
-        if not (len(saved_sedges) == len(sedges) and np.allclose(saved_sedges, sedges)):
+        if ((saved_sedges[0] == 0.0) != (sedges[0] == 0.0)
+                or len(saved_sedges) != len(sedges) or not np.allclose(saved_sedges, sedges)):
             raise ValueError(f"Cached RR sedges do not match current sedges. "
                            f"Cache file may be from different configuration.")
             
@@ -703,10 +726,19 @@ def _run_subsample_tpCF(data, random, sedges, mubin, with_weight,
                            f"Cache file may be from different configuration.")
         
         # Only give warning for with_weight difference
-        if saved_with_weight != with_weight:
+        if rr_weighted != with_weight:
             if verbose:
-                print(f"Warning: loaded RR was computed with with_weight={saved_with_weight}, "
+                print(f"Warning: loaded RR was computed with with_weight={rr_weighted}, "
                       f"but current with_weight={with_weight}. Proceeding with cached result.")
+
+        if not raw_self_pairs and abs(saved_sedges[0]) < 1e-5:
+            # Old writers adjusted npairs even for weighted or tiny positive bins.
+            if rr_weighted or saved_sedges[0] != 0.0:
+                warnings.warn(
+                    f"Legacy subsample RR cache {rr_filename} may contain an incorrect "
+                    "first bin. Rebuild with force_rr=True before using that bin.",
+                    RuntimeWarning, stacklevel=2,
+                )
         
         computed_muedges = saved_muedges
         sedges = saved_sedges
@@ -747,36 +779,26 @@ def _run_subsample_tpCF(data, random, sedges, mubin, with_weight,
         if rr_filename is not None:
             if verbose:
                 print(f"Saving RR results to {rr_filename}...")
-            # Save complete RR_result (structured array) with self-pair correction applied
-            RR_result_corrected = RR_result.copy()
-            if abs(sedges[0] - 0.0) < 1e-5:
-                # Apply self-pair correction before saving
-                npairs = RR_result_corrected['npairs'].copy()
-                npairs[0] -= nr
-                RR_result_corrected['npairs'] = npairs
-            
             RR_cache_dict = {
-                'RR_result': RR_result_corrected,
+                'RR_result': RR_result,
                 'sedges': sedges,
                 'muedges': computed_muedges,
                 'with_weight': with_weight,
                 'sub_boxsize': sub_boxsize,
+                'raw_self_pairs': True,
             }
             # Ensure directory exists
             os.makedirs(os.path.dirname(rr_filename), exist_ok=True)
             joblib.dump(RR_cache_dict, rr_filename)
 
     # Extract RR pair counts (same for all subvolumes)
-    RR = extract_npairs(RR_result, with_weight).reshape(sbin, mubin)
+    RR = extract_npairs(RR_result, rr_weighted, allow_zero_fallback=False).reshape(sbin, mubin)
+    if raw_self_pairs and not rr_weighted and sedges[0] == 0.0:
+        RR = _without_self_pairs(RR, len(random))
 
     # Get mu edges
     mumax_str = "mumax" if "mumax" in RR_result.dtype.names else "mu_max"
     muedges = np.append([0], RR_result[mumax_str].reshape(sbin, mubin)[0])
-    
-    # RR self-pair correction
-    RR_corrected = RR.copy()
-    if sedges[0] == 0.0 and RR_corrected[0, 0] >= nr:
-        RR_corrected[0, 0] -= nr
     
     # Count prepared subvolumes before constructing their statistical results.
     sub_pairs = count_subsamples(
@@ -795,8 +817,8 @@ def _run_subsample_tpCF(data, random, sedges, mubin, with_weight,
         DR_result = DR_sub[idx]
         
         # Extract pair counts
-        DD = extract_npairs(DD_result, with_weight).reshape(sbin, mubin)
-        DR = extract_npairs(DR_result, with_weight).reshape(sbin, mubin)
+        DD = _internal_pairs(DD_result, data_sub, sedges, (sbin, mubin), with_weight)
+        DR = extract_npairs(DR_result, with_weight, allow_zero_fallback=False).reshape(sbin, mubin)
         
         # Compute normalization factors
         if with_weight:
@@ -809,14 +831,9 @@ def _run_subsample_tpCF(data, random, sedges, mubin, with_weight,
         norm_DD = nd * nd - sum_wd2
         norm_DR = nd * nr
         
-        # Remove self-pairs from s=0, mu=0 bin
-        DD_corrected = DD.copy()
-        if sedges[0] == 0.0:
-            DD_corrected[0, 0] -= nd
-        
         # Create xismu object
         xismu_sub[idx] = create_xismu_from_pairs(
-            DD_corrected, DR, RR_corrected, norm_DD, norm_DR, norm_RR, sedges, muedges
+            DD, DR, RR, norm_DD, norm_DR, norm_RR, sedges, muedges
         )
     
     if verbose:
@@ -901,13 +918,31 @@ def check_and_shift_data(data_list, boxsize, n, index_list=None):
     return data_list_shifted
 
 
-def compute_total_pairs_and_norm(DD_internal=None, DD_cross=None, DR_internal=None, DR_cross=None, 
+def _without_self_pairs(counts, size):
+    """Remove native Corrfunc self-pairs from a copy of the zero-bin counts."""
+    if counts[0, 0] < size:
+        raise ValueError("Autocorrelation zero bin has fewer raw pairs than catalog objects")
+    corrected = counts.copy()
+    corrected[0, 0] = int(counts[0, 0]) - size
+    return corrected
+
+
+def _internal_pairs(value, catalog, sedges, shape, weighted):
+    """Extract native internal counts for an estimator, excluding self-pairs."""
+    counts = extract_npairs(value, weighted, allow_zero_fallback=False).reshape(shape)
+    if catalog is not None and not weighted and sedges[0] == 0.0:
+        return _without_self_pairs(counts, len(catalog))
+    return counts
+
+
+def compute_total_pairs_and_norm(DD_internal=None, DD_cross=None, DR_internal=None, DR_cross=None,
                                  RR_internal=None, RR_cross=None,
                                  data_list=None, random_list=None, sedges=None, mubin=None, 
-                                 with_weight=False, muedges=None):
+                                 with_weight=False, muedges=None, *,
+                                 dd_weighted=None, rr_weighted=None):
     """
     Compute total pair counts and normalization factors for full sample.
-    Inputs should be already weighted logs from extract_npairs.
+    Inputs may be raw structured histograms or previously extracted arrays.
     
     Parameters
     ----------
@@ -937,6 +972,10 @@ def compute_total_pairs_and_norm(DD_internal=None, DD_cross=None, DR_internal=No
         Whether to use weights.
     muedges : array-like, optional
         Mu bin edges. Will be returned if provided.
+    dd_weighted, rr_weighted : bool, optional
+        Weight mode used to count each autocorrelation. Defaults to with_weight.
+        For per-region internal maps, use the corresponding catalog list to
+        remove unweighted self-pairs. Aggregate arrays are taken as supplied.
     
     Returns
     -------
@@ -960,8 +999,6 @@ def compute_total_pairs_and_norm(DD_internal=None, DD_cross=None, DR_internal=No
         If none of DD_internal/DD_cross, DR_internal/DR_cross, RR_internal/RR_cross are provided.
         If sedges or mubin is None when pair computation is requested.
     """
-    import warnings
-    
     # Determine sbin
     sbin = len(sedges) - 1 if sedges is not None else None
     
@@ -1007,51 +1044,29 @@ def compute_total_pairs_and_norm(DD_internal=None, DD_cross=None, DR_internal=No
         'muedges': muedges
     }
     
-    # Helper function to sum contributions
-    def _sum_contributions(internal, cross, sbin, mubin):
-        total = np.zeros((sbin, mubin))
-        
-        def _extract_and_add(val, total, sbin, mubin):
-            """Extract npairs from value (if structured array) and add to total."""
-            if val is None:
-                return
-            # Check if it's a structured array (DDsmu result)
-            if isinstance(val, np.ndarray) and val.dtype.names is not None:
-                val = extract_npairs(val, with_weight)
-            # Now val should be a simple array
-            if isinstance(val, np.ndarray):
-                if val.ndim == 1:
-                    total += val.reshape(sbin, mubin)
-                else:
-                    total += val
-        
-        if internal is not None:
-            if isinstance(internal, dict):
-                for idx, val in internal.items():
-                    _extract_and_add(val, total, sbin, mubin)
-            else:  # ndarray
-                _extract_and_add(internal, total, sbin, mubin)
-        
-        if cross is not None:
-            if isinstance(cross, dict):
-                for pair, val in cross.items():
-                    _extract_and_add(val, total, sbin, mubin)
-            else:  # ndarray
-                _extract_and_add(cross, total, sbin, mubin)
-        
-        return total
-    
-    # Compute DD_total if inputs are provided
-    if DD_internal is not None or DD_cross is not None:
-        result['DD_total'] = _sum_contributions(DD_internal, DD_cross, sbin, mubin)
-    
-    # Compute DR_total if inputs are provided
-    if DR_internal is not None or DR_cross is not None:
-        result['DR_total'] = _sum_contributions(DR_internal, DR_cross, sbin, mubin)
-    
-    # Compute RR_total if inputs are provided
-    if RR_internal is not None or RR_cross is not None:
-        result['RR_total'] = _sum_contributions(RR_internal, RR_cross, sbin, mubin)
+    dd_weighted = with_weight if dd_weighted is None else dd_weighted
+    rr_weighted = with_weight if rr_weighted is None else rr_weighted
+    shape = (sbin, mubin)
+    for name, internal, cross, catalogs, weighted in (
+        ('DD', DD_internal, DD_cross, data_list, dd_weighted),
+        ('DR', DR_internal, DR_cross, None, with_weight),
+        ('RR', RR_internal, RR_cross, random_list, rr_weighted),
+    ):
+        if internal is None and cross is None:
+            continue
+        total = np.zeros(shape)
+        if isinstance(internal, dict):
+            for idx, value in internal.items():
+                if value is not None:
+                    catalog = catalogs[idx] if catalogs is not None and idx < len(catalogs) else None
+                    total += _internal_pairs(value, catalog, sedges, shape, weighted)
+        elif internal is not None:
+            total += extract_npairs(internal, weighted, allow_zero_fallback=False).reshape(shape)
+        cross_values = cross.values() if isinstance(cross, dict) else (cross,)
+        for value in cross_values:
+            if value is not None:
+                total += extract_npairs(value, weighted, allow_zero_fallback=False).reshape(shape)
+        result[f'{name}_total'] = total
     
     # Compute normalization factors and weights
     if data_list is not None:
@@ -1097,7 +1112,7 @@ def _jackknife_alpha(correction, nregions):
 def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_internal=None, DR_cross=None,
                                 RR_internal=None, RR_cross=None, data_list=None, random_list=None,
                                 sedges=None, mubin=None, with_weight=False, ngrids_1d=None,
-                                *, correction=None):
+                                *, correction=None, dd_weighted=None, rr_weighted=None):
     """
     Compute deductions (pairs and normalization) for excluding a subvolume.
     Returns what needs to be subtracted from totals.
@@ -1130,6 +1145,8 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
         Whether to use weights.
     ngrids_1d : int, optional
         Number of divisions along one axis.
+    dd_weighted, rr_weighted : bool, optional
+        Weight mode used to count each autocorrelation. Defaults to with_weight.
     correction : None or {'mohammad21'}, optional
         Scale cross deductions only; internal deductions and excluded catalog
         moments retain their original meanings. The total number of regions is
@@ -1153,15 +1170,16 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
         If sedges or mubin is None when pair computation is requested.
         If none of DD_internal/DD_cross, DR_internal/DR_cross, RR_internal/RR_cross are provided.
     """
-    import warnings
-
     nregions = (len(data_list) if data_list is not None else
                 len(random_list) if random_list is not None else
                 ngrids_1d ** 3 if ngrids_1d is not None else None)
     alpha = _jackknife_alpha(correction, nregions)
 
-    def cross_contribution(value):
-        counts = extract_npairs(value, with_weight).reshape(sbin, mubin)
+    dd_weighted = with_weight if dd_weighted is None else dd_weighted
+    rr_weighted = with_weight if rr_weighted is None else rr_weighted
+
+    def cross_contribution(value, weighted):
+        counts = extract_npairs(value, weighted, allow_zero_fallback=False).reshape(sbin, mubin)
         return counts if alpha == 1.0 else alpha * counts
     
     sbin = len(sedges) - 1 if sedges is not None else None
@@ -1210,7 +1228,8 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
         # Internal DD of excluded subvolume
         if DD_internal is not None and jk_idx in DD_internal:
             if DD_internal[jk_idx] is not None:
-                DD_deduct += extract_npairs(DD_internal[jk_idx], with_weight).reshape(sbin, mubin)
+                catalog = data_list[jk_idx] if data_list is not None and jk_idx < len(data_list) else None
+                DD_deduct += _internal_pairs(DD_internal[jk_idx], catalog, sedges, (sbin, mubin), dd_weighted)
         
         # Cross DD with neighbors
         if DD_cross is not None and ngrids_1d is not None:
@@ -1218,7 +1237,7 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
             for neighbor_idx in neighbors:
                 pair = (min(jk_idx, neighbor_idx), max(jk_idx, neighbor_idx))
                 if pair in DD_cross and DD_cross[pair] is not None:
-                    DD_deduct += cross_contribution(DD_cross[pair])
+                    DD_deduct += cross_contribution(DD_cross[pair], dd_weighted)
                     
         result['DD_deduct'] = DD_deduct
     
@@ -1229,7 +1248,9 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
         # Internal DR of excluded subvolume
         if DR_internal is not None and jk_idx in DR_internal:
             if DR_internal[jk_idx] is not None:
-                DR_deduct += extract_npairs(DR_internal[jk_idx], with_weight).reshape(sbin, mubin)
+                DR_deduct += extract_npairs(
+                    DR_internal[jk_idx], with_weight, allow_zero_fallback=False,
+                ).reshape(sbin, mubin)
         
         # Cross DR with neighbors (both directions)
         if DR_cross is not None and ngrids_1d is not None:
@@ -1238,12 +1259,12 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
                 # Direction 1: (jk_idx, neighbor_idx)
                 pair_ij = (jk_idx, neighbor_idx)
                 if pair_ij in DR_cross and DR_cross[pair_ij] is not None:
-                    DR_deduct += cross_contribution(DR_cross[pair_ij])
+                    DR_deduct += cross_contribution(DR_cross[pair_ij], with_weight)
                 
                 # Direction 2: (neighbor_idx, jk_idx)
                 pair_ji = (neighbor_idx, jk_idx)
                 if pair_ji in DR_cross and DR_cross[pair_ji] is not None:
-                    DR_deduct += cross_contribution(DR_cross[pair_ji])
+                    DR_deduct += cross_contribution(DR_cross[pair_ji], with_weight)
                     
         result['DR_deduct'] = DR_deduct
     
@@ -1254,7 +1275,8 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
         # Internal RR of excluded subvolume
         if RR_internal is not None and jk_idx in RR_internal:
             if RR_internal[jk_idx] is not None:
-                RR_deduct += extract_npairs(RR_internal[jk_idx], with_weight).reshape(sbin, mubin)
+                catalog = random_list[jk_idx] if random_list is not None and jk_idx < len(random_list) else None
+                RR_deduct += _internal_pairs(RR_internal[jk_idx], catalog, sedges, (sbin, mubin), rr_weighted)
         
         # Cross RR with neighbors
         if RR_cross is not None and ngrids_1d is not None:
@@ -1262,7 +1284,7 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
             for neighbor_idx in neighbors:
                 pair = (min(jk_idx, neighbor_idx), max(jk_idx, neighbor_idx))
                 if pair in RR_cross and RR_cross[pair] is not None:
-                    RR_deduct += cross_contribution(RR_cross[pair])
+                    RR_deduct += cross_contribution(RR_cross[pair], rr_weighted)
                     
         result['RR_deduct'] = RR_deduct
     
@@ -1302,7 +1324,7 @@ def compute_jackknife_deductions(jk_idx, DD_internal=None, DD_cross=None, DR_int
 
 def compute_jackknife_xi(DD_internal, DD_cross, DR_internal, DR_cross, RR_internal, RR_cross,
                          data_list, random_list, sedges, mubin, with_weight, muedges=None,
-                         *, correction=None):
+                         *, correction=None, dd_weighted=None, rr_weighted=None):
     """
     Compute two-point correlation function for each Jackknife sample.
     
@@ -1335,6 +1357,8 @@ def compute_jackknife_xi(DD_internal, DD_cross, DR_internal, DR_cross, RR_intern
         Whether to use weights.
     muedges : array-like, optional
         Mu bin edges. If None, will use default linear spacing from 0 to 1.
+    dd_weighted, rr_weighted : bool, optional
+        Weight mode used to count each autocorrelation. Defaults to with_weight.
     correction : None or {'mohammad21'}, optional
         Use ordinary delete-one samples by default. 'mohammad21' removes all
         internal pairs and alpha times incident cross pairs, with matching
@@ -1362,7 +1386,8 @@ def compute_jackknife_xi(DD_internal, DD_cross, DR_internal, DR_cross, RR_intern
     # Compute total pairs and normalization factors
     total_result = compute_total_pairs_and_norm(
         DD_internal, DD_cross, DR_internal, DR_cross, RR_internal, RR_cross,
-        data_list, random_list, sedges, mubin, with_weight, muedges
+        data_list, random_list, sedges, mubin, with_weight, muedges,
+        dd_weighted=dd_weighted, rr_weighted=rr_weighted,
     )
     
     # Check if we have sufficient data
@@ -1408,6 +1433,7 @@ def compute_jackknife_xi(DD_internal, DD_cross, DR_internal, DR_cross, RR_intern
             jk_idx, DD_internal, DD_cross, DR_internal, DR_cross,
             RR_internal, RR_cross, data_list, random_list,
             sedges, mubin, with_weight, ngrids_1d, correction=correction,
+            dd_weighted=dd_weighted, rr_weighted=rr_weighted,
         )
         
         # Compute Jackknife sample pairs by applying deductions
@@ -1449,15 +1475,6 @@ def compute_jackknife_xi(DD_internal, DD_cross, DR_internal, DR_cross, RR_intern
             norm_DR_jk += retained * (excluded_data * jk_random_weight
                                       + excluded_random * jk_data_weight)
             norm_RR_jk += retained * 2.0 * excluded_random * jk_random_weight
-        
-        # Apply self-pair correction for s=0, mu=0 bin
-        # When excluding a subvolume, we need to add back the self-pairs that were removed
-        # because the excluded particles no longer contribute to self-pairs
-        if sedges is not None and sedges[0] == 0.0:
-            if DD_jk is not None and deductions['excluded_data_weight'] is not None:
-                DD_jk[0, 0] += deductions['excluded_data_weight']
-            if RR_jk is not None and deductions['excluded_random_weight'] is not None:
-                RR_jk[0, 0] += deductions['excluded_random_weight']
         
         # Create xismu for this JK sample if we have valid results
         if all(v is not None for v in [DD_jk, DR_jk, RR_jk, norm_DD_jk, norm_DR_jk, norm_RR_jk]):

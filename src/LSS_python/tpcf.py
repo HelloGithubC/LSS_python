@@ -228,20 +228,55 @@ def run_tpCF_mock(mock_catalog, random_catalog, sedges, mubin, with_weight, run_
                     joblib.dump(RR_result, output_RR)
     return result_dict
 
-def cal_tpCF_from_pairs(DD_result, DR_result, RR_result, data, random, sbin, mubin, with_weight=False):
-    result_dict = {}
-    result_dict["DDnpairs"] = DD_result["npairs"].reshape(sbin, mubin)
-    result_dict["DRnpairs"] = DR_result["npairs"].reshape(sbin, mubin)
-    result_dict["RRnpairs"] = RR_result["npairs"].reshape(sbin, mubin)
-    if with_weight:
-        for key_str, result_temp in zip(["DDwpairs", "DRwpairs", "RRwpairs"], [DD_result, DR_result, RR_result]):
-            if np.all(result_temp["weightavg"] == 0):
-                result_dict[key_str] = result_temp["npairs"].reshape(sbin, mubin)
+def cal_tpCF_from_pairs(
+    DD_result, DR_result, RR_result, data, random, sbin, mubin,
+    with_weight=False, *, dd_weighted=None, dr_weighted=None, rr_weighted=None,
+):
+    """Build the Landy–Szalay estimate from raw Corrfunc histograms.
+
+    The per-histogram flags describe whether pair weights were computed.
+    None retains legacy detection for caches without a weight-mode marker.
+    """
+    result_dict = {"with_weight": bool(with_weight)}
+    components = (
+        ("DD", DD_result, dd_weighted, data),
+        ("DR", DR_result, dr_weighted, None),
+        ("RR", RR_result, rr_weighted, random),
+    )
+    has_zero_bin = abs(DD_result["smin"][0]) < 1e-10
+    for name, raw, weighted, autocorr_catalog in components:
+        raw_counts = raw["npairs"].reshape(sbin, mubin)
+        counts = raw_counts.copy()
+        result_dict[f"{name}npairs"] = counts
+
+        if with_weight:
+            if weighted is None:
+                weighted = np.any(raw["weightavg"] != 0)
+            if weighted:
+                # Corrfunc includes self-pairs in npairs but omits their weight
+                # from the sum represented by raw npairs * weightavg.
+                wpairs = (raw["npairs"] * raw["weightavg"]).reshape(sbin, mubin).astype(
+                    np.float64, copy=False,
+                )
             else:
-                result_dict[key_str] = (result_temp["npairs"] * result_temp["weightavg"]).reshape(sbin, mubin)
-        result_dict["with_weight"] = True
-    else:
-        result_dict["with_weight"] = False
+                wpairs = raw_counts.astype(np.float64)
+                if autocorr_catalog is not None and np.any(raw_counts):
+                    weights = autocorr_catalog[:, 3]
+                    if weights.size and not np.allclose([weights.min(), weights.max()], 1.0):
+                        warnings.warn(
+                            f"Using unweighted {name} counts for a catalog with non-unit weights",
+                            RuntimeWarning, stacklevel=2,
+                        )
+            result_dict[f"{name}wpairs"] = wpairs
+
+        if has_zero_bin and autocorr_catalog is not None:
+            self_pairs = len(autocorr_catalog)
+            nonself_pairs = int(raw_counts[0, 0]) - self_pairs
+            if nonself_pairs < 0:
+                raise ValueError(f"{name} zero bin has fewer raw pairs than catalog objects")
+            counts[0, 0] = nonself_pairs
+            if with_weight and not weighted:
+                wpairs[0, 0] = nonself_pairs
 
     if with_weight:
         DD = result_dict["DDwpairs"]
@@ -273,10 +308,6 @@ def cal_tpCF_from_pairs(DD_result, DR_result, RR_result, data, random, sbin, mub
     norm_r1r2 = sum_wr * sum_wr - sum_wr2
     norm_d1r2 = sum_wd * sum_wr_2
     norm_r1d2 = sum_wr * sum_wd_2
-
-    if abs(result_dict["sedges"][0] - 0.0) < 1e-10 and abs(result_dict["muedges"][0] - 0.0) < 1e-10:
-        DD[0,0] -= sum_wd2
-        RR[0,0] -= sum_wr2
 
     dd1d2 = DD / norm_d1d2
     dd1r2 = DR / norm_d1r2
@@ -517,15 +548,15 @@ def compute_RR_JK(random_list, sedges, mubin, with_weight, boxsize,
         "RR", None, random_list, sedges, mubin, with_weight, boxsize,
         refine_factors, nthreads, verbose, ngrids,
     )
-    # Preserve per-component weight compatibility and the legacy cache format.
+    # Combine the actual weighted sums, including components with zero weight.
     total = np.zeros((len(sedges) - 1, mubin), dtype=np.float64)
     for results in (internal, cross):
         for result in results.values():
             if result is not None:
-                total += extract_npairs(result, with_weight).reshape(total.shape)
+                total += extract_npairs(result, with_weight, allow_zero_fallback=False).reshape(total.shape)
     return internal, cross, total.ravel()
 
-def extract_npairs(result, with_weight):
+def extract_npairs(result, with_weight, *, allow_zero_fallback=True):
     """
     Extract npairs and weighted pairs from DDsmu result.
 
@@ -538,6 +569,9 @@ def extract_npairs(result, with_weight):
         - Dict of the above types (e.g., RR_internal, RR_cross)
     with_weight : bool
         Whether to use weights.
+    allow_zero_fallback : bool
+        Treat all-zero weightavg as unweighted counts for legacy inputs.
+        Disable for histograms known to have been counted with weights.
 
     Returns
     -------
@@ -549,7 +583,10 @@ def extract_npairs(result, with_weight):
 
     if isinstance(result, dict):
         # result is a dict like RR_internal or RR_cross
-        return {k: extract_npairs(v, with_weight) for k, v in result.items()}
+        return {
+            key: extract_npairs(value, with_weight, allow_zero_fallback=allow_zero_fallback)
+            for key, value in result.items()
+        }
 
     if isinstance(result, np.ndarray) and result.dtype.names is not None:
         # result is a structured array
@@ -557,8 +594,8 @@ def extract_npairs(result, with_weight):
 
         if with_weight:
             weightavg = result['weightavg']
-            if not np.all(weightavg == 0):
-                npairs = npairs * weightavg
+            if not allow_zero_fallback or np.any(weightavg != 0):
+                npairs = (npairs * weightavg).astype(np.float64, copy=False)
 
         return npairs
     else:

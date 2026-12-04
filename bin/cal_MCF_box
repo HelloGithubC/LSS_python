@@ -325,9 +325,12 @@ else:
     
     # Compute tpCF from pair counts using Landy-Szalay estimator
     print("Computing tpCF from pair counts...")
-    tpCF_result = cal_tpCF_from_pairs(DD_result, DR_result, RR_result, 
-                                      data_catalog, random_catalog, 
-                                      sbin, mubin, with_weight)
+    tpCF_result = cal_tpCF_from_pairs(
+        DD_result, DR_result, RR_result, data_catalog, random_catalog, sbin, mubin, with_weight,
+        dd_weighted=with_weight if "DD" in run_parts else None,
+        dr_weighted=with_weight if "DR" in run_parts else None,
+        rr_weighted=with_weight if "RR" in run_parts else None,
+    )
     
     # Save tpCF result to disk
     print(f"Saving tpCF result to {tpCF_result_filename}")

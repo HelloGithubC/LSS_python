@@ -129,7 +129,11 @@ def test_weighted_full_run_cache_controls_and_unit_weights(tmp_path):
     np.save(data_path, data)
     np.save(random_path, random)
     reference_pairs, reference_xi = _serial_reference(data, random, weighted=True)
-    args = _base_args(data_path, random_path) + ["--with_weight", "--save_dd_dr", "--verbose"]
+    args = _base_args(data_path, random_path) + [
+        "--with_weight", "--save_dd_dr", "--verbose",
+        "-dd", "DD_temp.pkl", "-dr", "DR_temp.pkl", "-rr", "RR_temp.pkl",
+        "-tpcf", "tpCF_temp.pkl",
+    ]
 
     _assert_success(_run_mpi(tmp_path, *args))
     for name in ("DD", "DR", "RR"):
@@ -221,7 +225,9 @@ def test_root_io_errors_exit_without_hanging(tmp_path, failure):
     np.save(data_path, data)
     np.save(random_path, random)
     if failure == "read":
-        args = _base_args(data_path, tmp_path / "missing-random.npy") + ["--only_run_rr"]
+        args = _base_args(data_path, tmp_path / "missing-random.npy") + [
+            "--only_run_rr", "-rr", "rr.pkl",
+        ]
     elif failure == "rr_output":
         blocked_parent = tmp_path / "not-a-directory"
         blocked_parent.write_text("file", encoding="utf-8")
@@ -231,7 +237,9 @@ def test_root_io_errors_exit_without_hanging(tmp_path, failure):
     else:
         blocked_parent = tmp_path / "not-a-directory"
         blocked_parent.write_text("file", encoding="utf-8")
-        args = _base_args(data_path, random_path) + ["--tpcf_filename", blocked_parent / "tpcf.pkl"]
+        args = _base_args(data_path, random_path) + [
+            "-rr", "rr.pkl", "--tpcf_filename", blocked_parent / "tpcf.pkl",
+        ]
     completed = _run_mpi(tmp_path, *args, timeout=30)
     assert completed.returncode != 0
     assert "Traceback" in completed.stderr or "error" in completed.stderr.lower()

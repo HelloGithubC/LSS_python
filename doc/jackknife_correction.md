@@ -78,11 +78,11 @@ H_k = H_full - H_internal,k - alpha * H_incident_cross,k
 
 This is applied to DD, DR and RR. Cross DD/RR already include both point
 orderings in the stored maps; alpha is applied once to those values. Both
-directed DR entries are scaled once. Internal deductions and the native
-self-pair content of raw counts are retained. The existing zero-bin add-back
-step is preserved after the deductions. At least three regions are required
-for this correction; the current grid-based entry has eight or more regions
-when using at least two divisions per axis.
+directed DR entries are scaled once. Reconstruction removes the native
+zero-separation self-pairs from unweighted internal DD and RR before summing
+or deducting those counts. Corrfunc's weighted sums already omit them.
+At least three regions are required for this correction. The grid-based entry
+has eight or more regions when using at least two divisions per axis.
 
 Normalizations use all possible catalog pairs, including spatially distant
 regions whose pairs do not occur in a measured separation bin. Let `D`, `R`

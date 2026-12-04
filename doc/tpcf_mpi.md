@@ -65,6 +65,7 @@ mpiexec -n 4 python bin/cal_MCF_box_mpi data.npy random.npy 4 \
   --boxsize 900 --ngrids 3 \
   -smin 0.5 -smax 150 -sbin 150 -mubin 120 \
   --with_weight --save_dd_dr \
+  --dd_filename results/DD.pkl --dr_filename results/DR.pkl \
   --rr_filename results/RR.pkl --tpcf_filename results/tpCF.pkl
 ```
 
@@ -79,15 +80,17 @@ Only rank zero loads catalogs and cached counts, selects work, calls the existin
 decisions and collectively participate in any required counting. Final tpCF
 results keep the existing estimator's normalization and zero-separation handling.
 
-Cache and output behavior follows the original box script:
+Cache and output paths are supplied on the command line.
 
-- Defaults are `RR_temp.pkl` and `tpCF_temp.pkl` in the working directory.
-- `--save_dd_dr` saves newly computed counts as `DD_temp.pkl` and `DR_temp.pkl`.
-  Existing DD/DR/RR files are reused when their respective force flags are absent.
+- `--rr_filename` is required. A full run also requires `--tpcf_filename`.
+- `--dd_filename` and `--dr_filename` opt into reuse of the corresponding counts.
+  `--save_dd_dr` requires both paths and saves newly computed counts there.
+  Existing DD/DR/RR files at the supplied paths are reused when their respective
+  force flags are absent.
 - An existing tpCF output skips the whole run unless `-force` is set. `-force`
   recomputes DD, DR, and tpCF; add `--force_rr` to recompute RR as well.
-- `--only_run_rr` ignores the positional data filename. It skips an existing RR
-  output unless `--force_rr` is supplied.
+- `--only_run_rr` needs only the RR output path and ignores the positional data
+  filename. It skips an existing RR output unless `--force_rr` is supplied.
 
 Cache selection uses filenames and force flags; it does not establish whether a
 cache was produced from the current catalogs, binning, or weight settings. Set
@@ -459,3 +462,22 @@ and `execution.json` above came from the launch wrapper. `TMPDIR` was set to the
 run's `tmp/`, `OMP_NUM_THREADS=1`, and Python bytecode writing was disabled. No
 checkpoint, retained Corrfunc temporary file, or Slurm stdout/error file was
 created. No production job was submitted.
+
+## AP-transformed box measurement
+
+`bin/cal_MCF_box_ap_mpi` applies AP conversion on rank zero to both catalogs,
+recomputes density from the transformed data when weights are enabled, and
+distributes pair counting across ranks. For example:
+
+```sh
+mpiexec -n 4 python bin/cal_MCF_box_ap_mpi data.npy random.npy 4 \
+  -fid 0.3 -1 -mod 0.25 -0.9 -z 0.5 --boxsize 900 --ngrids 3 \
+  -ww --rho-fix-n 30 --weight-power 2 \
+  -rr results/ap_rr.pkl -tpcf results/ap_tpcf.pkl
+```
+
+The AP arguments, weight options, and explicit output and cache paths follow
+`cal_MCF_box_ap`. The additional `--ngrids` accepts one or three positive
+integers. The separation maximum must fit within the smallest transformed block.
+Mixed float32 and float64 catalogs are promoted to float64 before AP conversion,
+with a warning identifying the promoted input.

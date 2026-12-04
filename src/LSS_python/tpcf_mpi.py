@@ -872,7 +872,7 @@ def _count_jackknife_mpi(comm, root, pair_type, data_list, random_list, sedges,
     for mapping in (internal, cross):
         for value in mapping.values():
             if value is not None:
-                total += extract_npairs(value, with_weight).reshape(total.shape)
+                total += extract_npairs(value, with_weight, allow_zero_fallback=False).reshape(total.shape)
     return internal, cross, total.ravel()
 
 

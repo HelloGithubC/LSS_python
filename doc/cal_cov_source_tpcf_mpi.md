@@ -56,8 +56,8 @@ All option names and aliases from the current serial script are retained.
 | `-weipow / --weight-power` | Raise data weights only to this power, default 1; ignored when weights are disabled |
 | `--weight-method` | Declare the raw mark method n<k>, gn<k>, or r<radius>; requires -ww, default n30 |
 | `--weight-token` | Alternative single canonical method/power identity; conflicts and joint tokens are rejected |
-| `-rr / --rr_filename` | RR joblib cache, default `RR_temp.pkl` in the working directory |
-| `-tpcf / --tpcf_filename` | Compact sample output, default `tpCF_temp.pkl` in the working directory; read using `XismuCovarianceIO.load` |
+| `-rr / --rr_filename` | Required RR joblib cache path |
+| `-tpcf / --tpcf_filename` | Required compact sample output path, read using `XismuCovarianceIO.load` |
 | `-f / --force` | Recompute an existing sample output; RR remains reusable unless `-frr` is also set |
 | `-frr / --force_rr` | Recompute and overwrite RR when the measurement actually runs |
 | `-v / --verbose` | Configuration, catalog sizes/dtypes, cache decisions, assignments and progress |
@@ -70,7 +70,6 @@ gn data use norm(columns 5-7)/rho(column 4) before the power. Add
 `--no-divide-by-rho` for raw norm; old six-column vectors are accepted only
 in that explicit raw mode. Scalar gn marks must already contain the selected
 scalar quantity. Gn result objects record `gradient_divide_by_rho` as well.
-AP sources and cache policies are unchanged.
 
 The workflow is:
 

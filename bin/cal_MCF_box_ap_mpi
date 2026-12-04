@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Measure the AP-transformed box correlation function with MPI."""
+
+import sys
+from time import perf_counter
+
+import numpy as np
+
+from LSS_python.tpcf_ap_cli import parse_args, prepare_ap_catalogs
+from LSS_python.tpcf_mpi_cli import prepare_cache, run_measurement
+
+
+def print_configuration(args, nranks):
+    """Print the run configuration on root before catalog loading."""
+    if args.rho_fix_n is not None:
+        density = f"rho-fix-n {args.rho_fix_n}"
+    elif args.rho_fix_r is not None:
+        density = f"rho-fix-r {args.rho_fix_r}"
+    else:
+        density = "-"
+    print("=" * 60, flush=True)
+    print("MPI AP two-point correlation calculation", flush=True)
+    for name, value in (
+        ("mode", "DD + DR + RR -> tpCF"),
+        ("data", args.data_filename),
+        ("random", args.random_filename),
+        ("MPI ranks", nranks),
+        ("threads per rank", args.nthreads),
+        ("fiducial", args.fiducial_values),
+        ("modified", args.modify_values),
+        ("redshift", args.redshift),
+        ("boxsize", args.boxsize),
+        ("ngrids", np.asarray(args.ngrids).tolist()),
+        ("s range / bins", f"[{args.smin}, {args.smax}] / {args.sbin}"),
+        ("mu bins", args.mubin),
+        ("with_weight", args.with_weight),
+        ("weight power", args.weight_power if args.with_weight else "-"),
+        ("density", density),
+        ("refine factors", args.xyz_refine_factors),
+        ("RR output", args.rr_filename),
+        ("tpCF output", args.tpcf_filename),
+        ("DD cache", args.dd_filename),
+        ("DR cache", args.dr_filename),
+        ("save DD/DR", args.save_dd_dr),
+        ("force DD/DR/tpCF", args.force),
+        ("force RR", args.force_rr),
+    ):
+        print(f"  {name:20s}: {value}", flush=True)
+    print("=" * 60, flush=True)
+
+
+def prepare_run(args):
+    state = prepare_cache(args)
+    if state["skip"]:
+        return state
+    print("[2/4] Loading and AP-converting catalogs ...", flush=True)
+    started = perf_counter()
+    state["data"], state["random"], state["boxsize"] = prepare_ap_catalogs(args)
+    boxsize_new = np.broadcast_to(np.asarray(state["boxsize"], dtype=float), (3,))
+    if args.verbose:
+        print(f"       catalogs ready: data shape={state['data'].shape}, "
+              f"random shape={state['random'].shape}, "
+              f"AP-scaled boxsize={boxsize_new.tolist()}, "
+              f"block widths={(boxsize_new / np.asarray(args.ngrids)).tolist()}, "
+              f"elapsed={perf_counter() - started:.2f}s", flush=True)
+    if args.smax > np.min(boxsize_new / args.ngrids):
+        raise ValueError("smax must not exceed the smallest AP-transformed block width")
+    return state
+
+
+def main():
+    args = parse_args(mpi=True)
+    args.only_run_rr = False
+    return run_measurement(args, prepare_run, print_configuration, ap=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
