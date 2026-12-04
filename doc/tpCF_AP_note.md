@@ -9,7 +9,7 @@
 | 参数 | 含义 | 当前行为 |
 | --- | --- | --- |
 | `convert_method="dense"` | 将源网格的计数重新分配到目标网格 | 使用面积权重，是本文重点 |
-| `convert_method="simple"` | 原有简单插值路径 | 保留插值内核，已统一背景输入处理并修正近基准返回值 |
+| `convert_method="simple"` | 原有简单插值路径 | 在源网格插值，零红移使用恒等几何 |
 | `convert_algorithm="polygon"` | dense 路径的单元重叠算法 | **默认值，C++ 与 Numba 均已实现** |
 | `convert_algorithm="curved_gauss8"` | 真实曲边区域，加分段 Gauss–Legendre 八点积分 | C++ 与 Numba 均已实现 |
 | `convert_algorithm="curved_analytic"` | 真实曲边区域，加分段解析积分 | C++ 与 Numba 均已实现 |
@@ -17,7 +17,7 @@
 
 `convert_algorithm` 是新增的关键字参数，已有位置参数顺序保留。未知算法名称抛出 `ValueError`。正式接口没有 `legacy` 选项；旧实现位于 `archive/ap_dense_legacy/`。
 
-入口会先检查算法名称，再判断方法和 AP 位移。未知名称即使在基准宇宙学下也会报错。三个有效名称都能用于近基准快速返回；`simple` 也检查名称，但仍执行原有插值，名称只决定 dense 面积算法。
+入口先检查算法名称，再选择转换方法。未知名称即使在基准宇宙学下也会报错。`simple` 也检查名称，名称只决定 dense 面积算法。
 
 ## 2. DA、Hz 和 AP 几何
 
@@ -28,7 +28,7 @@
 - 两参数模型使用 `omega_m`、`w`，对应 `wa=0`。
 - 三参数模型使用 `omega_m`、`w0`、`wa`；入口中的 `w_f`、`w_m` 此时表示 `w0`。
 - `wa_f`、`wa_m` 默认都是 `0`；任一显式为 `None` 时，dense 与 simple 的共享输入标准化函数将两者都设为 `0`，沿用常数 `w` 回退约定。
-- 输入红移要求有限且非负；dense 与 simple 路径均使用 `z_eff=max(redshift, 1e-4)`，simple 在位移判断之前就应用下限，使零红移输入避开 `DA_m/DA_f=0/0`。
+- 输入红移要求有限且非负。正红移按实际值计算。两侧宇宙学使用相同的 `H0`，因此零红移采用解析极限 `alpha_perp=alpha_parallel=1`。
 
 `_ap_dense.ap_geometry` 调用 `base.Hz_w0wa` 和 `base.DA`，各计算 fiducial/model 两个值。当前背景为平直、物质加暗能量的 CPL 模型：
 
@@ -335,13 +335,11 @@ $$
 
 ```mermaid
 flowchart TD
-    A["AP.tpcf_convert_main"] --> B["算法、方法、ap_tol 检查"]
+    A["AP.tpcf_convert_main"] --> B["检查算法和方法"]
     B --> C{"convert_method"}
     C -->|dense| D["检查源计数与 assistant 网格"]
     D --> E["_ap_dense.ap_geometry：准备 DA、Hz 和 a、b"]
-    E --> F{"AP distance 小于 ap_tol？"}
-    F -->|是| G["直接返回 assis_xismu"]
-    F -->|否| H["_ap_dense.convert_xismu"]
+    E --> H["_ap_dense.convert_xismu"]
     I["xismu.cosmo_conv_DenseToSparse"] --> J["检查算法并准备 ap_geometry"]
     J --> H
     H --> K{"c_api"}
@@ -354,26 +352,16 @@ flowchart TD
     P --> Q
     Q --> R["构造新 xismu，复制坐标与权重矩"]
     R --> S["后续 get_xis、积分剖面、get_diff_array"]
-    C -->|simple| T["normalize_background_inputs：红移下限与 wa 回退"]
-    T --> U["_should_convert：计算 AP 位移"]
-    U --> V{"位移小于 ap_tol？"}
-    V -->|是| W["有 assistant 返回 assistant，否则返回源对象"]
-    V -->|否| X["cosmo_conv_simple：标准化输入后执行原有插值"]
+    C -->|simple| X["cosmo_conv_simple：正红移插值，零红移保持源格计数"]
 ```
 
 ### 8.1 高层入口与直接对象方法
 
 高层 dense 路径要求 `assis_xismu`，目标尺寸来自它的 `(sbin,mubin)`，源与 assistant 必须有相同的正 `smax`。输入计数及归一化常数也会被检查。
 
-AP 位移定义为：
+dense 路径始终从源计数重分箱，包括恒等几何和有限差分中的微小位移。assistant 提供目标网格坐标和尺寸。若分析要求 `no_bias` 的 fiducial 残差严格为零，可用同一套恒等重分箱结果构造分析目标。
 
-$$
-d_{\rm AP}=\sqrt{(a-1)^2+(b-1)^2}.
-$$
-
-当 `d_AP<ap_tol` 时直接返回 **assistant 本身**，不是复制对象或先重新分箱。`ap_tol` 默认 `1e-5`；设为 `0` 可强制执行计数映射，包括恒等 AP 的重分箱。
-
-当前高层调用的是 `ap_geometry -> convert_xismu`，**没有再调用对象方法** `cosmo_conv_DenseToSparse`，以避免重复计算背景。直接使用该对象方法则是另一条入口，它准备几何后进入同一个 `convert_xismu`，不带高层 `ap_tol` 快速返回。直接方法仍允许不提供 `assistant_xismu`，显式指定 `sbin2,mubin2`，默认目标尺寸为 `150×120`。
+高层入口与直接对象方法 `cosmo_conv_DenseToSparse` 均调用 `ap_geometry -> convert_xismu`。直接方法也支持显式指定 `sbin2,mubin2`，默认目标尺寸为 `150×120`。
 
 两条入口的参数别名对应为：`omega_mf,w_f,omega_mm,w_m,wa_f,wa_m` 对应 `omstd,wstd,omwrong,wwrong,wastd,wawrong`。
 
@@ -432,7 +420,7 @@ converted = tpcf_convert_main(
     assis_xismu=assistant_xismu,
     wa_f=0.0, wa_m=0.2,
     smin_mapping=3.0, smax_mapping=60.0,
-    c_api=True, ap_tol=1e-5,
+    c_api=True,
     convert_algorithm="polygon",
 )
 xi = converted.get_xis()
@@ -440,27 +428,11 @@ xi = converted.get_xis()
 
 将示例算法名称改为 `curved_gauss8` 或 `curved_analytic` 即可使用对应曲边内核，`c_api` 同样选择 C++ 或 Numba。
 
-### 8.5 simple 分支的审查修正（2026-10-18）
+### 8.5 simple 分支的输入与返回值
 
-针对审查发现的返回值和背景输入不一致，已完成以下处理：
+高层入口和 `xismu.cosmo_conv_simple` 使用相同的背景输入规则。宇宙学参数须有限，红移须非负。任一侧的 `wa` 为 `None` 时，两侧按常数 w 计算。
 
-| 场景 | 原行为 | 修正后行为 |
-| --- | --- | --- |
-| `simple` 的 AP 位移小于 `ap_tol`，没有 assistant | 返回默认值 `None` | 返回输入 `xismu` 本身 |
-| 同上，但提供了 assistant | 返回 assistant | 保持返回 assistant 本身 |
-| `redshift=0` | 位移判断先算 DA 比值，产生 `0/0` | 判断前使用 `1e-4`；实际插值使用同一有效红移 |
-| 任一 `wa=None` | 判断阶段回退常数 w，但后续可能将 None 传入 Numba | 判断与插值均将两侧 wa 设为 `0` |
-| 直接调用 `xismu.cosmo_conv_simple` | wa 回退缺失，红移验证不完整 | 使用相同的输入标准化规则 |
-
-共享规则位于 `_ap_dense.normalize_background_inputs`，由 dense 的 `ap_geometry`、simple 高层分支及其直接对象方法调用。它检查宇宙学输入有限性和红移非负性，并返回统一的有效红移、`wa_f`、`wa_m`。
-
-simple 的小位移返回采用对象复用，不复制对象；调用者修改返回对象时会影响对应的源对象或 assistant。设置 `ap_tol=0` 时，即使模型与基准相同，高层也会进入插值路径。
-
-本次保留 `_AP_core.mapping_smudata_to_another_cosmology_simple -> simple_core` 的原有双线性插值及计数重建。simple 高层仍先计算背景判断位移，需要转换时对象方法再按相同参数计算背景；它没有改用 dense 的四边形内核。dense 的一次几何准备和计数映射结构不变，PS 使用的 `_ap_convert_factors`、`_should_convert` 也未全局改写。
-
-针对性验证覆盖近基准返回的对象身份、零红移与显式 `1e-4` 的一致性、两侧及单侧 `wa=None` 与常数 w 的一致性，以及无效红移的报错；高层入口和直接对象方法分别检查。测试位于 `tests/test_ap_polygon.py` 中的 `test_simple_*`。
-
-本次相关检查共 60 项通过，包含 16 项新增 simple 边界用例及既有四边形/Numba 一致性检查。另以常数 w、非零 wa 两组普通参数对照归档旧 simple 实现，DD/DR/RR 逐项一致，最大绝对差为 0。
+正红移沿用 `_AP_core.mapping_smudata_to_another_cosmology_simple -> simple_core` 的双线性插值。零红移在源网格保持原计数。两种情况都构造新的 `xismu`。测试覆盖微小位移、零红移恒等计数、常数 w 回退及无效红移。
 
 ## 9. 曲边实现与验证
 
@@ -468,7 +440,7 @@ simple 的小位移返回采用对象复用，不复制对象；调用者修改�
 
 独立参考位于 `tests/test_ap_curved.py`：枚举全部源格和目标格，不使用生产候选搜索；用 `brentq` 独立寻找曲边与径向边的交点，再用 SciPy 自适应积分计算 `W(v)` 及完整源格面积。单元权重绝对误差目标为 `1e-10`，整幅映射对照使用 `rtol=1e-10, atol=1e-12`。
 
-覆盖各向同性、`1e-12` 量级的近各向同性、粗细网格、`s=0`、中间截断、四顶点均在目标格外、跨格、非零径向下界、部分角向网格和窗口、输出截断。另检查适用条件下的计数守恒、C++/Numba 一致性、C++ 单线程/双线程逐元素一致性、`ap_tol=0` 强制进入三种内核，以及 Gauss8 无法收敛时明确报错。原有 polygon 和 simple 测试保留。
+覆盖各向同性、`1e-12` 量级的近各向同性、粗细网格、`s=0`、中间截断、四顶点均在目标格外、跨格、非零径向下界、部分角向网格和窗口、输出截断。另检查适用条件下的计数守恒、C++/Numba 一致性、C++ 单线程/双线程逐元素一致性、三种内核的恒等重分箱，以及 Gauss8 无法收敛时明确报错。
 
 代表点运行器为 `tests/validate_ap_curved.py`，无参数显示帮助。它从历史诊断中选取两参数 tpCF、两参数和三参数 `weipow=-1 refit_fix` 的三个红移对，包含普通点、已知异常点和每个切片实际训练 AP 比例的极值。比较归一化 DD/DR/RR、统计向量及固定 precision 下的原始卡方，不训练 PCA。耗时只计入两个切片的完整 `tpcf_convert_main` 调用（含背景准备、面积映射和对象重建），排除数据加载、统计量及卡方计算；每种情况预热后交错测量。
 
@@ -556,7 +528,7 @@ PYTHONPATH=src python tests/validate_ap_curved.py --run \
 
 | 文件 | 主要职责 |
 | --- | --- |
-| [AP.py](../src/LSS_python/AP.py) | `tpcf_convert_main`、方法分支与高层近基准判断 |
+| [AP.py](../src/LSS_python/AP.py) | `tpcf_convert_main` 和高层方法分支 |
 | [_ap_dense.py](../src/LSS_python/_ap_dense.py) | 算法检查、共享背景输入标准化、dense 背景准备、输入验证和结果重建 |
 | [base.py](../src/LSS_python/base.py) | `Hz_w0wa`、`DA`、`comov_dist` |
 | [tpcf.py](../src/LSS_python/tpcf.py) | `xismu`、直接转换入口、相关函数与后续统计 |

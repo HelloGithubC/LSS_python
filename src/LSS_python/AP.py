@@ -1,6 +1,5 @@
 import numpy as np
 from numba import njit
-import math
 
 from .base import Hz, DA, Hz_w0wa
 from .xismu import xismu
@@ -8,7 +7,14 @@ from .HI import cal_HI_factor
 
 
 def _ap_convert_factors(redshift, omega_mf, w_f, omega_mm, w_m, wa_f=None, wa_m=None):
-    if wa_f is None or wa_m is None:
+    from ._ap_dense import normalize_background_inputs
+
+    constant_w = wa_f is None or wa_m is None
+    redshift, wa_f, wa_m = normalize_background_inputs(
+        redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m)
+    if redshift == 0.0:
+        return 1.0, 1.0
+    if constant_w:
         Hz_f, Hz_m = Hz(redshift, omega_mf, w_f), Hz(redshift, omega_mm, w_m)
         DA_f, DA_m = DA(redshift, omega_mf, w_f), DA(redshift, omega_mm, w_m)
     else:
@@ -17,23 +23,13 @@ def _ap_convert_factors(redshift, omega_mf, w_f, omega_mm, w_m, wa_f=None, wa_m=
     return DA_m / DA_f, Hz_f / Hz_m
 
 
-def _should_convert(redshift, omega_mf, w_f, omega_mm, w_m, wa_f=None, wa_m=None, ap_tol=1e-5):
-    """Decide by the Euclidean distance of (perp-1, parallel-1) instead of
-    comparing each cosmological parameter independently."""
-    perp, parallel = _ap_convert_factors(redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m)
-    ap_distance = math.sqrt((perp - 1.0) ** 2 + (parallel - 1.0) ** 2)
-    return ap_distance >= ap_tol, perp, parallel
-
-
-def tpcf_convert_main(xismu: xismu, omega_mf, w_f, omega_mm, w_m, redshift, convert_method="dense", assis_xismu=None, wa_f=0.0, wa_m=0.0, smin_mapping=3.0, smax_mapping=60.0, c_api=True, ap_tol=1e-5, *, convert_algorithm="polygon") -> xismu:
+def tpcf_convert_main(xismu: xismu, omega_mf, w_f, omega_mm, w_m, redshift, convert_method="dense", assis_xismu=None, wa_f=0.0, wa_m=0.0, smin_mapping=3.0, smax_mapping=60.0, c_api=True, *, convert_algorithm="polygon") -> xismu:
     """Convert pair counts with area overlap weights on the dense route.
 
     ``convert_algorithm`` selects polygon, adaptive Gauss8, or analytic dense areas.
-    The simple route retains its existing interpolation. For dense conversion the
-    assistant supplies the target grid; AP displacements below ``ap_tol`` return
-    that assistant itself, while ``ap_tol=0`` forces count mapping.
-    Simple conversion uses the same background-input policy and returns the
-    source itself at negligible displacement when no assistant is supplied.
+    For dense conversion the assistant supplies the target grid, including for
+    identity rebinning. The simple route interpolates on the source grid.
+    At zero redshift the AP factors are both exactly one in the fixed-H0 model.
     """
     from ._ap_dense import (ap_geometry, convert_xismu, normalize_background_inputs,
                             validate_algorithm, validate_xismu)
@@ -41,15 +37,11 @@ def tpcf_convert_main(xismu: xismu, omega_mf, w_f, omega_mm, w_m, redshift, conv
     validate_algorithm(convert_algorithm)
     if convert_method not in ("dense", "simple"):
         raise ValueError("convert_method must be 'simple' or 'dense'")
-    if not np.isfinite(ap_tol) or ap_tol < 0:
-        raise ValueError("ap_tol must be finite and nonnegative")
     if convert_method == "dense":
         if assis_xismu is None:
             raise RuntimeError("Assis xismu is required for dense conversion")
         shape = validate_xismu(xismu, assis_xismu)
         geometry = ap_geometry(redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m)
-        if geometry.distance < ap_tol:
-            return assis_xismu
         return convert_xismu(xismu, geometry, *shape, smin_mapping, smax_mapping,
                              assis_xismu, c_api, convert_algorithm)
 
@@ -58,11 +50,6 @@ def tpcf_convert_main(xismu: xismu, omega_mf, w_f, omega_mm, w_m, redshift, conv
     if xismu.xis is None:
         _ = xismu.get_xis()
     sbin, mubin = xismu.xis.shape
-    should_convert, _, _ = _should_convert(
-        redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m, ap_tol=ap_tol
-    )
-    if not should_convert:
-        return assis_xismu if assis_xismu is not None else xismu
     if sbin > 300 and mubin > 240:
         raise RuntimeError(f"Simple conversion is not available for {sbin:d} sbins and {mubin:d} mubins")
     return xismu.cosmo_conv_simple(
@@ -250,26 +237,18 @@ def ps_2d_convert_main(
         wa_m=w_am,
     )
 
-def snap_box_convert_main(position, omega_mf, w_f, omega_mm, w_m, redshift, boxsize_old, wa_f=0.0, wa_m=None, los_axis=2, inplace=False, return_boxsize_new=False, ap_tol=1e-5):
+def snap_box_convert_main(position, omega_mf, w_f, omega_mm, w_m, redshift, boxsize_old, wa_f=0.0, wa_m=None, los_axis=2, inplace=False, return_boxsize_new=False):
     """
     position: The position of the particles. ndarray with shape (N, 3)
     boxsize: The boxsize of the simulation. float or ndarray is OK.
 
     Return:
-        The converted position. ndarray with shape (N, 3)
+        The converted positions with shape (N, 3). If return_boxsize_new is
+        true, also return the converted box side lengths as a three-element array.
     """
     if not inplace:
         position = np.copy(position)
 
-    should_convert, _, _ = _should_convert(
-        redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m, ap_tol=ap_tol
-    )
-    if not should_convert:
-        print(f"Warning: AP effect is negligible (AP distance < {ap_tol:g}), return position directly")
-        if return_boxsize_new:
-            return position, boxsize_old
-        else:
-            return position
     perp_convert_factor, parallel_convert_factor = _ap_convert_factors(
         redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m
     )

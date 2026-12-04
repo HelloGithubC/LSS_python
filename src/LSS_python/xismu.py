@@ -587,11 +587,6 @@ class xismu(object):
         redshift, wastd, wawrong = normalize_background_inputs(
             redshift, omstd, wstd, omwrong, wwrong, wastd, wawrong)
 
-        Hstd = Hz_w0wa_jit(redshift, omstd, wstd, wastd)
-        Hnew = Hz_w0wa_jit(redshift, omwrong, wwrong, wawrong)
-        DAstd = DA_jit(redshift, omstd, wstd, wastd)
-        DAnew = DA_jit(redshift, omwrong, wwrong, wawrong)
-
         if self.DD is None or self.DR is None or self.RR is None:
             raise ValueError("DD, DR, RR must be set before converting")
 
@@ -604,17 +599,21 @@ class xismu(object):
             axis=2,
         )
 
-        new_data = mapping_smudata_to_another_cosmology_simple(
-            data,
-            DAstd,
-            DAnew,
-            Hstd,
-            Hnew,
-            deltamu=1.0 / self.mubin,
-            max_mubin=self.mubin,
-            smin_mapping=smin_mapping,
-            smax_mapping=smax_mapping,
-        )
+        if redshift == 0.0:
+            # The fixed-H0 limit is the identity on the existing grid.
+            new_data = data
+        else:
+            new_data = mapping_smudata_to_another_cosmology_simple(
+                data,
+                DA_jit(redshift, omstd, wstd, wastd),
+                DA_jit(redshift, omwrong, wwrong, wawrong),
+                Hz_w0wa_jit(redshift, omstd, wstd, wastd),
+                Hz_w0wa_jit(redshift, omwrong, wwrong, wawrong),
+                deltamu=1.0 / self.mubin,
+                max_mubin=self.mubin,
+                smin_mapping=smin_mapping,
+                smax_mapping=smax_mapping,
+            )
 
         temp_DD = new_data[:, :, 0] * self.DDnorm
         temp_DR = new_data[:, :, 1] * self.DRnorm

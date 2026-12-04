@@ -7,7 +7,7 @@ import pytest
 
 from LSS_python._ap_polygon import map_counts, polygon_rate
 from LSS_python._ap_dense import ap_geometry, validate_mapping
-from LSS_python.AP import _ap_convert_factors, tpcf_convert_main
+from LSS_python.AP import _ap_convert_factors, snap_box_convert_main, tpcf_convert_main
 from LSS_python.xismu import xismu
 
 
@@ -185,10 +185,18 @@ def test_ap_ratios_must_be_finite_and_positive(alpha_perp, alpha_parallel):
         )
 
 
-def test_prepared_geometry_floors_redshift_and_falls_back_when_wa_is_none():
-    geometry = ap_geometry(0., .3071, -1., .34, -.92, None, None)
-    expected = _ap_convert_factors(1e-4, .3071, -1., .34, -.92, 0., 0.)
-    assert geometry.redshift == pytest.approx(1e-4)
+def test_prepared_geometry_has_identity_limit_at_zero_redshift():
+    geometry = ap_geometry(0., .3071, -1., .34, -.92, .1, -.2)
+    assert geometry.redshift == 0.
+    assert geometry.alpha_perp == geometry.alpha_parallel == 1.
+    assert _ap_convert_factors(0., .3071, -1., .34, -.92, .1, -.2) == (1., 1.)
+
+
+def test_prepared_geometry_keeps_small_positive_redshift_and_wa_fallback():
+    redshift = 1e-5
+    geometry = ap_geometry(redshift, .3071, -1., .34, -.92, None, .3)
+    expected = _ap_convert_factors(redshift, .3071, -1., .34, -.92, 0., 0.)
+    assert geometry.redshift == redshift
     assert geometry.alpha_perp == pytest.approx(expected[0], rel=1e-13)
     assert geometry.alpha_parallel == pytest.approx(expected[1], rel=1e-13)
 
@@ -252,19 +260,11 @@ def test_high_level_polygon_api_preserves_xismu_metadata_and_assistant_grid():
         np.testing.assert_array_equal(getattr(source, name), value)
 
 
-@pytest.mark.parametrize("algorithm", ["polygon", "curved_gauss8", "curved_analytic"])
-def test_high_level_identity_returns_assistant_and_requires_grid_for_conversion(algorithm):
+def test_high_level_dense_requires_assistant_grid():
     source = _make_xismu((8, 6), smax=30., seed=12)
-    assistant = _make_assistant((3, 2), smax=30.)
-    assert tpcf_convert_main(
-        source, .3071, -1., .3071, -1., .7,
-        assis_xismu=assistant, c_api=False, convert_algorithm=algorithm,
-    ) is assistant
-
     with pytest.raises(RuntimeError, match="assistant|Assis xismu"):
         tpcf_convert_main(
-            source, .3071, -1., .34, -.92, .7,
-            c_api=False, convert_algorithm="polygon",
+            source, .3071, -1., .3071, -1., .7, c_api=False,
         )
 
 
@@ -283,7 +283,7 @@ def test_direct_xismu_method_can_use_explicit_output_sizes_without_assistant():
 @pytest.mark.parametrize("algorithm,error", [
     ("bogus", ValueError),
 ])
-def test_algorithm_validation_precedes_identity_fast_path(algorithm, error):
+def test_algorithm_validation_precedes_assistant_validation(algorithm, error):
     source = _make_xismu((2, 2), smax=2., seed=3)
     with pytest.raises(error):
         tpcf_convert_main(
@@ -294,18 +294,34 @@ def test_algorithm_validation_precedes_identity_fast_path(algorithm, error):
 
 @pytest.mark.parametrize("algorithm", ["polygon", "curved_gauss8", "curved_analytic"])
 @pytest.mark.parametrize("c_api", [False, True])
-def test_high_level_ap_tolerance_zero_forces_nonidentity_conversion(algorithm, c_api):
+@pytest.mark.parametrize("redshift,model", [(.8, (.3071, -1.)), (0., (.34, -.92))])
+def test_high_level_dense_identity_rebins_source_counts(algorithm, c_api, redshift, model):
     source = _make_xismu((300, 240), smax=30., seed=14)
     assistant = _make_assistant((4, 3), smax=30.)
     result = tpcf_convert_main(
-        source, .3071, -1., .3071, -1., .8, assis_xismu=assistant,
-        smin_mapping=0., smax_mapping=30., ap_tol=0., c_api=c_api,
+        source, .3071, -1., *model, redshift, assis_xismu=assistant,
+        smin_mapping=0., smax_mapping=30., c_api=c_api,
         convert_algorithm=algorithm,
     )
     assert result is not assistant
     for name in ("DD", "DR", "RR"):
         expected = getattr(source, name).reshape(4, 75, 3, 80).sum(axis=(1, 3))
         np.testing.assert_allclose(getattr(result, name), expected, rtol=2e-12, atol=1e-10)
+
+
+def test_small_dense_ap_shifts_change_counts_on_both_sides_of_fiducial():
+    source = _make_xismu((12, 12), smax=30., seed=15)
+    assistant = _make_assistant((4, 3), smax=30.)
+    counts = [
+        tpcf_convert_main(
+            source, .3111, -1., om, -1., .099, assis_xismu=assistant,
+            smin_mapping=3., smax_mapping=27., c_api=False,
+        ).DD
+        for om in (.31105, .3111, .31115)
+    ]
+    assert not np.allclose(counts[0], counts[1], rtol=0., atol=1e-10)
+    assert not np.allclose(counts[2], counts[1], rtol=0., atol=1e-10)
+    assert not np.allclose(counts[0], counts[2], rtol=0., atol=1e-10)
 
 
 def test_background_is_evaluated_once_per_conversion(monkeypatch):
@@ -319,7 +335,7 @@ def test_background_is_evaluated_once_per_conversion(monkeypatch):
     source = _make_xismu((8, 6), smax=12., seed=78)
     assistant = _make_assistant((4, 3), smax=12.)
     tpcf_convert_main(source, .3071, -1., .34, -.92, .8,
-                      assis_xismu=assistant, c_api=False, ap_tol=0.)
+                      assis_xismu=assistant, c_api=False)
     assert da.call_count == hz.call_count == 2
 
 
@@ -392,32 +408,30 @@ def test_raw_binding_keeps_historical_positional_signature(algorithm):
 
 @pytest.mark.parametrize("model_w", [-1., -1. + 1e-10])
 @pytest.mark.parametrize("with_assistant", [False, True])
-def test_simple_negligible_ap_returns_available_object(model_w, with_assistant):
+def test_simple_near_identity_returns_interpolated_counts(model_w, with_assistant):
     source = _make_xismu((150, 120), smax=150., seed=91)
     assistant = _make_xismu((150, 120), smax=150., seed=92) if with_assistant else None
     result = tpcf_convert_main(source, .3071, -1., .3071, model_w, .8,
                                convert_method="simple", assis_xismu=assistant)
-    assert result is (assistant if with_assistant else source)
+    assert result is not assistant and result is not source
+    for name in ("DD", "DR", "RR"):
+        np.testing.assert_allclose(getattr(result, name), getattr(source, name), atol=1e-7)
     assert np.all(np.isfinite(result.get_xis()))
 
 
 @pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.filterwarnings("error::RuntimeWarning")
-def test_simple_zero_redshift_matches_explicit_floor(direct):
+def test_simple_zero_redshift_keeps_source_counts(direct):
     source = _make_xismu((150, 120), smax=150., seed=93)
     if direct:
-        def convert(z):
-            return source.cosmo_conv_simple(omstd=.3071, wstd=-1., omwrong=.35,
-                                             wwrong=-.9, redshift=z)
+        actual = source.cosmo_conv_simple(
+            omstd=.3071, wstd=-1., omwrong=.35, wwrong=-.9, redshift=0.,
+        )
     else:
-        def convert(z):
-            return tpcf_convert_main(source, .3071, -1., .35, -.9, z,
-                                      convert_method="simple", ap_tol=0.)
-    actual, expected = convert(0.), convert(1e-4)
+        actual = tpcf_convert_main(source, .3071, -1., .35, -.9, 0., convert_method="simple")
     assert actual is not source
     for name in ("DD", "DR", "RR"):
-        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
-        assert np.all(np.isfinite(getattr(actual, name)))
+        np.testing.assert_allclose(getattr(actual, name), getattr(source, name), rtol=1e-15, atol=0.)
 
 
 @pytest.mark.parametrize("wa_pair", [(None, None), (None, .3), (.3, None)])
@@ -432,8 +446,7 @@ def test_simple_missing_wa_matches_constant_w_fallback(wa_pair, direct):
     else:
         def convert(wa_f, wa_m):
             return tpcf_convert_main(source, .3071, -1., .35, -.9, .8,
-                                      convert_method="simple", wa_f=wa_f, wa_m=wa_m,
-                                      ap_tol=0.)
+                                      convert_method="simple", wa_f=wa_f, wa_m=wa_m)
     actual, expected = convert(*wa_pair), convert(0., 0.)
     for name in ("DD", "DR", "RR"):
         np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
@@ -448,3 +461,29 @@ def test_simple_rejects_invalid_redshift(redshift, direct):
             source.cosmo_conv_simple(redshift=redshift)
         else:
             tpcf_convert_main(source, .3071, -1., .35, -.9, redshift, convert_method="simple")
+
+
+@pytest.mark.parametrize("redshift", [0., .099])
+def test_snap_box_ap_applies_identity_or_small_shift(redshift):
+    position = np.array([[1., 2., 3.], [4., 5., 6.]])
+    converted, boxsize = snap_box_convert_main(
+        position, .3111, -1., .31115, -1., redshift, 100., return_boxsize_new=True,
+    )
+    if redshift == 0.:
+        factors = np.ones(3)
+    else:
+        perp, parallel = _ap_convert_factors(redshift, .3111, -1., .31115, -1.)
+        factors = np.array([perp, perp, parallel])
+        assert np.any(factors != 1.)
+    np.testing.assert_array_equal(converted, position * factors)
+    assert isinstance(boxsize, np.ndarray)
+    np.testing.assert_array_equal(boxsize, 100. * factors, strict=True)
+
+
+@pytest.mark.parametrize("convert,args", [
+    (tpcf_convert_main, (None, .31, -1., .32, -1., .1)),
+    (snap_box_convert_main, (None, .31, -1., .32, -1., .1, 100.)),
+])
+def test_removed_ap_tolerance_keyword_is_rejected(convert, args):
+    with pytest.raises(TypeError, match="ap_tol"):
+        convert(*args, ap_tol=0.)

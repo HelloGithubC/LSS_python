@@ -1069,7 +1069,7 @@ def get_fisher_from_tpcf(xismu_source_dict, xismu_assis_dict, snap_ids, redshift
             omega_mm, w_m = minus_point
             wa_m = 0.0
         else:
-            omega_mm, w_m, w_am = minus_point
+            omega_mm, w_m, wa_m = minus_point
         xismu_dict_temp = {}
         for snap_id in snap_ids:
             xismu_temp = tpcf_convert_main(

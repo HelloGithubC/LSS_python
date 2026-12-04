@@ -10,10 +10,9 @@
 
 ## 几何与计数
 
-DA、Hz 在一次转换中各计算 fiducial/model 两个值。dense 路径统一使用
-`z=max(redshift,1e-4)`；任一 wa 为 None 时按常数 w 处理。几何内核只接收
-`alpha_perp=DA_m/DA_f`、`alpha_parallel=Hz_f/Hz_m`。
-PS 等其他转换路径不随此次迁移改变。
+正红移按实际值计算 fiducial/model 的 DA 和 Hz。任一 wa 为 None 时按常数 w 处理。
+几何内核接收 `alpha_perp=DA_m/DA_f`、`alpha_parallel=Hz_f/Hz_m`。
+两侧宇宙学使用相同的 H0，因此零红移采用两个 AP 因子均为一的解析极限。
 
 候选源格搜索使用四个逆变换角点，并按相交角向格边界上的缩放因子保守扩展径向范围。
 映射后的源格以四条直线构成四边形，按周界顺序与目标矩形裁剪：
@@ -28,7 +27,8 @@ polygon 使用直线弦近似。两种 curved 方法使用真实曲边，分母�
 
 高层输出使用 assistant 的尺寸和坐标，源/目标要求相同 smax；直接调用对象方法仍可
 不提供 assistant、显式给出 sbin2/mubin2。DD/DR/RR、归一化常数及权重矩保留原有含义。
-近基准快速返回直接返回 assistant；设置 `ap_tol=0` 强制执行重分箱。
+dense 路径始终从源计数重分箱，包括恒等映射。粒子坐标转换同样应用任意非零红移
+对应的缩放因子，零红移使用恒等变换。
 
 ## 曲边数值规则
 

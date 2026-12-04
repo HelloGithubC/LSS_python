@@ -25,15 +25,14 @@ class APGeometry:
 
     @property
     def alpha_perp(self):
+        if self.redshift == 0.0:
+            # DA(z) tends to c*z/H0, so its ratio has the same limit as H_f/H_m.
+            return self.alpha_parallel
         return self.DA_m / self.DA_f
 
     @property
     def alpha_parallel(self):
         return self.Hz_f / self.Hz_m
-
-    @property
-    def distance(self):
-        return float(np.hypot(self.alpha_perp - 1., self.alpha_parallel - 1.))
 
 
 def normalize_background_inputs(redshift, omega_mf, w_f, omega_mm, w_m, wa_f=0., wa_m=0.):
@@ -43,12 +42,15 @@ def normalize_background_inputs(redshift, omega_mf, w_f, omega_mm, w_m, wa_f=0.,
     parameters = np.asarray([redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m], dtype=float)
     if not np.all(np.isfinite(parameters)) or redshift < 0:
         raise ValueError("Cosmological parameters must be finite and redshift must be nonnegative")
-    return max(float(redshift), 1e-4), wa_f, wa_m
+    return float(redshift), wa_f, wa_m
 
 
 def ap_geometry(redshift, omega_mf, w_f, omega_mm, w_m, wa_f=0., wa_m=0.):
     """Evaluate each distance/rate once, including the constant-w fallback."""
     z, wa_f, wa_m = normalize_background_inputs(redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m)
+    if z == 0.0:
+        hubble_constant = float(Hz_w0wa(z, omega_mf, w_f, wa_f))
+        return APGeometry(z, hubble_constant, hubble_constant, 0.0, 0.0)
     geometry = APGeometry(z, float(Hz_w0wa(z, omega_mf, w_f, wa_f)),
                           float(Hz_w0wa(z, omega_mm, w_m, wa_m)),
                           float(DA(z, omega_mf, w_f, wa_f)), float(DA(z, omega_mm, w_m, wa_m)))
@@ -132,7 +134,9 @@ def convert_xismu(source, geometry, sbin2, mubin2, smin_mapping, smax_mapping,
     else:
         from ._AP_core import mapping_smudata_dense as mapper
     data = np.stack([source.DD, source.DR, source.RR], axis=-1)
-    mapped = mapper(data, (geometry.Hz_f, geometry.Hz_m, geometry.DA_f, geometry.DA_m),
+    # The mapper's background tuple encodes only the two AP ratios.
+    background_ratios = (geometry.alpha_parallel, 1.0, 1.0, geometry.alpha_perp)
+    mapped = mapper(data, background_ratios,
                     (source.sbin, sbin2, source.mubin, mubin2), (0., float(source.smax), 0., 1.),
                     (smin_mapping, smax_mapping, 0., 1.), convert_algorithm=convert_algorithm)
     if assistant is None:
