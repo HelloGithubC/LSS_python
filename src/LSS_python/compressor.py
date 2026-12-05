@@ -173,7 +173,7 @@ class Compressor:
         self._fisher_matrix = None  # Fisher information matrix (for MOPED)
 
     def get_fisher_matrix(self):
-        """Get the Fisher information matrix.
+        """Get the Fisher information matrix for the MOPED training covariance.
 
         This method is only available for MOPED compression. An error is
         raised if the compressor uses a different method.
@@ -224,10 +224,14 @@ class Compressor:
             Noise/variance data for automatic component selection. Only used
             when n_components is None.
 
-        # KL-specific parameters
         cov_noise : ndarray, shape (n_features, n_features), optional
-            Precomputed positive-definite noise covariance, mutually exclusive
-            with X_noise.
+            Precomputed positive-definite noise covariance for KL or MOPED.
+            For KL, mutually exclusive with X_noise. For MOPED, this is the
+            covariance used to construct the weights and is mutually exclusive
+            with cov_matrix. Estimate any held-out likelihood covariance
+            separately after applying transform().
+
+        # KL-specific parameters
         snr_variance_threshold : float, optional
             Signal-to-noise variance-ratio threshold required for KL
             compression.  The generalized KL eigenvalue is
@@ -254,7 +258,8 @@ class Compressor:
             function_values[i, 1] = f(parameter_points[i, 1])
             Required for MOPED compression.
         cov_matrix : ndarray, shape (n_features, n_features), optional
-            Covariance matrix. Required for MOPED compression.
+            Compatibility name for the MOPED training covariance. Supply
+            either cov_noise or cov_matrix for MOPED.
 
         Returns
         -------
@@ -355,8 +360,8 @@ class Compressor:
                 raise ValueError("X_signal must have at least one sample")
             self._mean = np.mean(X_signal, axis=0)
 
-        if cov_noise is not None and self.method != 'kl':
-            raise ValueError("cov_noise is only supported for KL compression")
+        if cov_noise is not None and self.method == 'pca':
+            raise ValueError("cov_noise is only supported for KL and MOPED compression")
 
         # Dispatch to method-specific fit
         if self.method == 'pca':
@@ -369,11 +374,13 @@ class Compressor:
                 cov_noise=cov_noise,
             )
         elif self.method == 'moped':
+            if cov_noise is not None and cov_matrix is not None:
+                raise ValueError("cov_noise and cov_matrix are mutually exclusive for MOPED")
             self._fit_moped(
                 X_signal,
                 parameter_points=parameter_points,
                 function_values=function_values,
-                cov_matrix=cov_matrix,
+                cov_matrix=cov_noise if cov_noise is not None else cov_matrix,
             )
 
         self.is_fitted = True
