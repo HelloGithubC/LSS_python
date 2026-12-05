@@ -325,7 +325,7 @@ def create_rho(
         if isinstance(boxsize, (float, int, np.floating, np.integer)):
             boxsize = np.array([boxsize, boxsize, boxsize], dtype=np.float64)
         else:
-            boxsize = np.asarray(boxsize, dtype=np.float64)
+            boxsize = np.array(boxsize, dtype=np.float64, copy=True)
         for i in range(3):
             max_pos = np.max(pos[:, i])
             if max_pos - boxsize[i] > 1.0:

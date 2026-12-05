@@ -10,8 +10,10 @@ import joblib
 import numpy as np
 
 from LSS_python.AP import snap_box_convert_main
-from LSS_python.marks import create_rho, create_rho_fix_r
-from LSS_python.measurement_weights import apply_mark_power, prepare_box_catalog
+from LSS_python.marks import create_drho, create_rho, create_rho_fix_r
+from LSS_python.measurement_weights import (
+    _scalar_mark, apply_mark_power, prepare_box_catalog,
+)
 from LSS_python.tpcf import cal_tpCF_from_pairs, run_tpCF
 
 
@@ -37,12 +39,18 @@ def parse_args(argv=None, *, mpi=False):
 
     weights = parser.add_argument_group("Density weights")
     weights.add_argument("--with_weight", "-ww", action="store_true",
-                         help="Recompute data density after AP and use random catalog weights")
+                         help="Recompute data marks (density or gradient) after AP and "
+                              "use random catalog weights")
     density = weights.add_mutually_exclusive_group()
     density.add_argument("--rho-fix-n", type=int, metavar="K",
                          help="Recompute density using K nearest neighbors")
+    density.add_argument("--rho-fix-gn", type=int, metavar="K",
+                         help="Recompute the density gradient magnitude using K nearest neighbors")
     density.add_argument("--rho-fix-r", type=float, metavar="R",
                          help="Recompute density within radius R in AP coordinates")
+    weights.add_argument("--no-divide-by-rho", dest="divide_by_rho", action="store_false",
+                         help="Use the raw gradient magnitude instead of magnitude/rho "
+                              "(--rho-fix-gn with --with_weight only)")
     weights.add_argument("--weight-power", "-weipow", type=float, metavar="P",
                          help="Use recomputed data density raised to P (required with --with_weight)")
 
@@ -80,19 +88,24 @@ def parse_args(argv=None, *, mpi=False):
     if len(args.fiducial_values) != len(args.modify_values) or len(args.fiducial_values) not in (2, 3):
         parser.error("--fiducial_values and --modify_values must each have 2 or each have 3 values")
 
+    if not args.divide_by_rho and (not args.with_weight or args.rho_fix_gn is None):
+        parser.error("--no-divide-by-rho requires --with_weight with --rho-fix-gn K")
+
     if args.with_weight:
         if args.weight_power is None:
             parser.error("--weight-power is required with --with_weight")
         if not math.isfinite(args.weight_power):
             parser.error("--weight-power must be finite")
-        if args.rho_fix_n is None and args.rho_fix_r is None:
-            parser.error("--with_weight requires one of --rho-fix-n K or --rho-fix-r R")
+        if args.rho_fix_n is None and args.rho_fix_gn is None and args.rho_fix_r is None:
+            parser.error("--with_weight requires one of --rho-fix-n K, --rho-fix-gn K, or --rho-fix-r R")
         if args.rho_fix_n is not None and args.rho_fix_n <= 0:
             parser.error("--rho-fix-n must be a positive integer")
+        if args.rho_fix_gn is not None and args.rho_fix_gn <= 0:
+            parser.error("--rho-fix-gn must be a positive integer")
         if args.rho_fix_r is not None and (not math.isfinite(args.rho_fix_r) or args.rho_fix_r <= 0):
             parser.error("--rho-fix-r must be finite and positive")
-    elif any(value is not None for value in (args.weight_power, args.rho_fix_n, args.rho_fix_r)):
-        parser.error("--weight-power, --rho-fix-n, and --rho-fix-r require --with_weight")
+    elif any(value is not None for value in (args.weight_power, args.rho_fix_n, args.rho_fix_gn, args.rho_fix_r)):
+        parser.error("--weight-power, --rho-fix-n, --rho-fix-gn, and --rho-fix-r require --with_weight")
 
     if mpi:
         if len(args.ngrids) not in (1, 3) or any(n <= 0 for n in args.ngrids):
@@ -139,14 +152,23 @@ def prepare_ap_catalogs(args):
         if args.rho_fix_n is not None:
             print(f"Recomputing density after AP with k={args.rho_fix_n}")
             density_boxsize = np.broadcast_to(boxsize_new, (3,)).copy()
-            rho = create_rho(data_catalog, boxsize=density_boxsize, k=args.rho_fix_n,
-                             nthreads=args.nthreads)
+            raw_mark = create_rho(data_catalog, boxsize=density_boxsize, k=args.rho_fix_n,
+                                  nthreads=args.nthreads)
+        elif args.rho_fix_gn is not None:
+            print(f"Recomputing density gradient after AP with k={args.rho_fix_gn}")
+            density_boxsize = np.broadcast_to(boxsize_new, (3,)).copy()
+            rho, drho = create_drho(data_catalog, boxsize=density_boxsize,
+                                    k=args.rho_fix_gn, nthreads=args.nthreads)
+            raw_mark = _scalar_mark(
+                np.column_stack((rho, drho)), f"gn{args.rho_fix_gn}", 0,
+                divide_by_rho=args.divide_by_rho,
+            )
         else:
             print(f"Recomputing density after AP with r={args.rho_fix_r}")
-            rho = create_rho_fix_r(data_catalog, boxsize=boxsize_new, r=args.rho_fix_r,
-                                   nthreads=args.nthreads, verbose=args.verbose)
-        print(f"Applying weight power: rho**{args.weight_power}")
-        data_catalog = np.column_stack((data_catalog, apply_mark_power(rho, args.weight_power)))
+            raw_mark = create_rho_fix_r(data_catalog, boxsize=boxsize_new, r=args.rho_fix_r,
+                                        nthreads=args.nthreads, verbose=args.verbose)
+        print(f"Applying weight power: raw_mark**{args.weight_power}")
+        data_catalog = np.column_stack((data_catalog, apply_mark_power(raw_mark, args.weight_power)))
 
     return data_catalog, random_catalog, boxsize_new
 
