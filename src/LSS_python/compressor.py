@@ -200,7 +200,7 @@ class Compressor:
     def fit(self, X_signal=None, *, n_components=None, pca_ratio_sum_max=None,
             X_noise=None, snr_variance_threshold=None, snr_threshold=None,
             fiducial_array=None, parameter_points=None, function_values=None,
-            cov_matrix=None):
+            cov_matrix=None, cov_noise=None):
         """Fit the compression model.
 
         Parameters
@@ -225,6 +225,9 @@ class Compressor:
             when n_components is None.
 
         # KL-specific parameters
+        cov_noise : ndarray, shape (n_features, n_features), optional
+            Precomputed positive-definite noise covariance, mutually exclusive
+            with X_noise.
         snr_variance_threshold : float, optional
             Signal-to-noise variance-ratio threshold required for KL
             compression.  The generalized KL eigenvalue is
@@ -352,6 +355,9 @@ class Compressor:
                 raise ValueError("X_signal must have at least one sample")
             self._mean = np.mean(X_signal, axis=0)
 
+        if cov_noise is not None and self.method != 'kl':
+            raise ValueError("cov_noise is only supported for KL compression")
+
         # Dispatch to method-specific fit
         if self.method == 'pca':
             self._fit_pca(X_signal, n_components=n_components, pca_ratio_sum_max=pca_ratio_sum_max, X_noise=X_noise)
@@ -360,6 +366,7 @@ class Compressor:
                 X_signal,
                 X_noise=X_noise,
                 snr_variance_threshold=snr_variance_threshold,
+                cov_noise=cov_noise,
             )
         elif self.method == 'moped':
             self._fit_moped(
@@ -571,7 +578,7 @@ class Compressor:
     # KL (Karhunen-Loève) implementation
     # =========================================================================
 
-    def _fit_kl(self, X_signal, X_noise=None, snr_variance_threshold=None):
+    def _fit_kl(self, X_signal, X_noise=None, snr_variance_threshold=None, *, cov_noise=None):
         """Fit KL compression using generalized eigenvalue decomposition.
 
         Solves the generalized eigenvalue problem:
@@ -586,7 +593,10 @@ class Compressor:
         X_noise : ndarray, shape (n_samples_var, n_features), optional
             Noise/variance data. If provided, cov_noise is computed from this array.
             The first dimension can differ from X_signal, but the second dimension
-            (n_features) must match. If None, an identity matrix is used (no noise).
+            (n_features) must match. If both noise inputs are omitted, use identity.
+        cov_noise : ndarray, shape (n_features, n_features), optional
+            Precomputed positive-definite noise covariance. Mutually exclusive
+            with X_noise.
         snr_variance_threshold : float, required
             Signal-to-noise variance-ratio threshold. Keep all modes with
             λ >= snr_variance_threshold.  To select an amplitude SNR of at
@@ -615,7 +625,9 @@ class Compressor:
         # Compute cov_signal from X_signal
         cov_signal = np.cov(X_signal, rowvar=False)
 
-        # Compute cov_noise from X_noise or use identity
+        if X_noise is not None and cov_noise is not None:
+            raise ValueError("X_noise and cov_noise are mutually exclusive")
+
         if X_noise is not None:
             X_noise = np.asarray(X_noise, dtype=np.float64)
             if X_noise.ndim != 2:
@@ -626,10 +638,14 @@ class Compressor:
                     f"but X_signal has {X_signal.shape[1]} features"
                 )
             cov_noise = np.cov(X_noise, rowvar=False)
-        else:
+        elif cov_noise is None:
             # Use identity matrix (no noise weighting)
             n_features = X_signal.shape[1]
             cov_noise = np.eye(n_features)
+        else:
+            cov_noise = np.asarray(cov_noise, dtype=np.float64)
+            if not np.all(np.isfinite(cov_noise)):
+                raise ValueError("cov_noise must contain only finite values")
 
         n_features = len(self._mean)
         if cov_signal.shape != (n_features, n_features):
