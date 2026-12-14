@@ -362,11 +362,14 @@ else:
     
     # Compute tpCF from pair counts using Landy-Szalay estimator
     print("Computing tpCF from pair counts...")
+    # Mock pair counting always passes the base-weight column to Corrfunc, so
+    # the estimator must use weighted pair sums and weighted normalizations.
+    count_weighted = True
     tpCF_result = cal_tpCF_from_pairs(
-        DD_result, DR_result, RR_result, mock_catalog, random_catalog, sbin, mubin, with_weight,
-        dd_weighted=with_weight if "DD" in run_parts else None,
-        dr_weighted=with_weight if "DR" in run_parts else None,
-        rr_weighted=with_weight if "RR" in run_parts else None,
+        DD_result, DR_result, RR_result, mock_catalog, random_catalog, sbin, mubin, count_weighted,
+        dd_weighted=count_weighted if "DD" in run_parts else None,
+        dr_weighted=count_weighted if "DR" in run_parts else None,
+        rr_weighted=count_weighted if "RR" in run_parts else None,
     )
     
     # Save tpCF result to disk

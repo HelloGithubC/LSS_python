@@ -141,12 +141,15 @@ def run_measurement(args, prepare_run, print_configuration, *, mock=False, ap=Fa
                 started = perf_counter()
                 print("[4/4] Computing tpCF from pair counts...", flush=True)
                 counts = state["counts"]
+                # Mock pair counting always passes the base-weight column to
+                # Corrfunc, so the estimator must use weighted sums for it.
+                count_weighted = True if mock else args.with_weight
                 result = cal_tpCF_from_pairs(
                     counts["DD"], counts["DR"], counts["RR"], state["data"], state["random"],
-                    args.sbin, args.mubin, args.with_weight,
-                    dd_weighted=args.with_weight if "DD" in control["parts"] else None,
-                    dr_weighted=args.with_weight if "DR" in control["parts"] else None,
-                    rr_weighted=args.with_weight if "RR" in control["parts"] else None,
+                    args.sbin, args.mubin, count_weighted,
+                    dd_weighted=count_weighted if "DD" in control["parts"] else None,
+                    dr_weighted=count_weighted if "DR" in control["parts"] else None,
+                    rr_weighted=count_weighted if "RR" in control["parts"] else None,
                 )
                 if args.verbose:
                     print(f"       tpCF calculation finished in {perf_counter() - started:.2f}s", flush=True)
