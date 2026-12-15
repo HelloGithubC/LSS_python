@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute non-periodic box 2pCF using MPI-distributed Corrfunc block tasks.
+"""Compute periodic or non-periodic box 2pCF using MPI-distributed Corrfunc block tasks.
 
 Rank zero reads catalogs, selects cached counts, and writes results. All ranks
 participate in run_tpCF_mpi; nthreads specifies the OpenMP threads per rank.
@@ -10,14 +10,14 @@ from pathlib import Path
 import sys
 from time import perf_counter
 
-import joblib
-from LSS_python.tpcf_mpi_cli import prepare_cache, run_measurement
 import numpy as np
 
+from LSS_python.measurement_weights import prepare_box_catalog
+from LSS_python.tpcf_cache import build_box_expected_metadata
+from LSS_python.tpcf_mpi_cli import prepare_cache, run_measurement
 from LSS_python.weight_token import (
     add_measurement_weight_arguments, resolve_measurement_weights,
 )
-from LSS_python.measurement_weights import prepare_box_catalog, attach_weight_metadata
 
 
 def positive_int(value):
@@ -39,6 +39,8 @@ def build_parser():
                         help="One box length or three axis lengths; positions lie in [0, boxsize]")
     parser.add_argument("--ngrids", "-ngrids", nargs="+", type=positive_int, required=True,
                         help="One grid division or three axis divisions; smax <= min(boxsize/ngrids)")
+    parser.add_argument("--periodic", action="store_true",
+                        help="Use periodic pair-counting boundaries (marks are always periodic)")
     parser.add_argument("-smin", type=float, default=0.0, help="Minimum separation")
     parser.add_argument("-smax", type=float, default=150.0, help="Maximum separation")
     parser.add_argument("-sbin", type=positive_int, default=150, help="Separation bins")
@@ -88,8 +90,16 @@ def parse_arguments(argv=None):
         parser.error("--boxsize must contain finite positive lengths")
     if not np.isfinite(args.smin) or not np.isfinite(args.smax) or not 0 <= args.smin < args.smax:
         parser.error("separations must be finite and satisfy 0 <= smin < smax")
+    min_blocks = 3 if args.periodic else 2
+    if np.any(args.ngrids < min_blocks):
+        parser.error(
+            f"--ngrids requires at least {min_blocks} blocks along each axis "
+            f"for {'periodic' if args.periodic else 'non-periodic'} MPI box counting"
+        )
     if args.smax > np.min(args.boxsize / args.ngrids):
         parser.error("smax must not exceed the smallest block width (boxsize/ngrids)")
+    if args.periodic and args.smax >= 0.5 * np.min(args.boxsize):
+        parser.error("periodic smax must be strictly smaller than half the shortest box side")
     resolve_measurement_weights(args, parser)
     return args
 
@@ -104,7 +114,10 @@ def print_configuration(args, nranks):
         ("random", args.random_filename),
         ("MPI ranks", nranks),
         ("threads per rank", args.nthreads),
+        ("periodic pairs", args.periodic),
+        ("mark periodic", True),
         ("boxsize", args.boxsize.tolist()),
+        ("effective box", args.boxsize.tolist()),
         ("ngrids", args.ngrids.tolist()),
         ("block widths", (args.boxsize / args.ngrids).tolist()),
         ("s range / bins", f"[{args.smin}, {args.smax}] / {args.sbin}"),
@@ -149,7 +162,18 @@ def prepare_run(args):
     """On root, plan cache reuse and load the inputs needed by the selected mode."""
     from LSS_python.pair_counting import prepare_catalogs
 
-    state = prepare_cache(args)
+    sedges = np.linspace(args.smin, args.smax, args.sbin + 1)
+    if not args.only_run_rr and Path(args.tpcf_filename).exists() and not args.force:
+        return {
+            "data": None, "random": None, "counts": {}, "parts": [],
+            "outputs": {}, "skip": f"tpCF result {args.tpcf_filename} exists, skipping",
+        }
+    expected, expected_tpcf, context = build_box_expected_metadata(
+        args, sedges, only_run_rr=args.only_run_rr,
+    )
+    state = prepare_cache(args, expected)
+    state["metadata_context"] = context
+    state["tpcf_metadata"] = expected_tpcf
     if state["skip"]:
         return state
 

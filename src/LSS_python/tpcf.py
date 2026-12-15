@@ -11,12 +11,14 @@ import warnings
 
 import joblib
 import numpy as np
-from Corrfunc.theory import DDsmu
 from Corrfunc.mocks import DDsmu_mocks
 from tqdm import tqdm
 
-from .corrfunc import call_DDsmu
+from .corrfunc import call_DDsmu, normalize_boxsize, wrap_periodic_positions
 from .pair_counting import PairCounts, build_pair_tasks, count_pair_task, get_neighbors
+from .tpcf_cache import (
+    attach_pair_metadata, build_pair_metadata, pair_weight_mode, save_pair_counts,
+)
 from .xismu import (
     average_xismus_dict_list, cal_convert_factor, get_diff_array,
     get_diff_array_2d, meannorm, packarray1d, packarray2d,
@@ -55,25 +57,46 @@ def __getattr__(name):
         _legacy_xismu_warned = True
     return result_class
 
-def run_tpCF(data_catalog, random_catalog, sedges, mubin, with_weight, run_parts=["all"], refine_factors=(2, 2, 1), output_dict=None, nthreads=1, verbose=False):
+def run_tpCF(data_catalog, random_catalog, sedges, mubin, with_weight, run_parts=["all"], refine_factors=(2, 2, 1), output_dict=None, nthreads=1, verbose=False, *, periodic=False, boxsize=None, pair_metadata=None):
     """
     data_catalog & random_catalog: ndarray, three cols: [x, y, z](without weight) or four cols: [x, y, z, weight]
-    run_parts: List. Support all, ALL, DD, DR, RR. If including all or ALL, run_parts will be set to ["DD", "DR", "RR"]
+    run_parts: List. Support all, ALL, DD, DR, RR. If including all or ALL, run_parts will be set to ["DD", "DR", "RR"].
+    periodic controls only pair counting; periodic calls require boxsize and
+    smax < min(boxsize) / 2. Pair metadata context may provide input identities,
+    effective weight configurations, and AP geometry for saved caches.
     """
 
     if "all" in run_parts or "ALL" in run_parts:
         run_parts = ["DD", "DR", "RR"]
     if isinstance(run_parts, str):
         run_parts = [run_parts]
+    if not isinstance(periodic, (bool, np.bool_)):
+        raise ValueError("periodic must be boolean")
+    periodic = bool(periodic)
 
-    if "DD" in run_parts or "DR" in run_parts:
+    box = normalize_boxsize(boxsize, required=periodic)
+    if periodic:
+        edges = np.asarray(sedges, dtype=np.float64)
+        if edges.ndim != 1 or len(edges) < 2 or np.any(~np.isfinite(edges)):
+            raise ValueError("sedges must be a finite one-dimensional array")
+        if edges[-1] >= 0.5 * np.min(box):
+            raise ValueError("periodic pair counting requires smax < min(boxsize) / 2")
+
+    need_data = "DD" in run_parts or "DR" in run_parts
+    need_random = "RR" in run_parts or "DR" in run_parts
+    if need_data and need_random and data_catalog is not None and random_catalog is not None:
         if data_catalog.dtype != random_catalog.dtype:
-            if data_catalog.dtype == np.float32:
-                random_catalog = random_catalog.astype(np.float32)
-            elif data_catalog.dtype == np.float64:
-                random_catalog = random_catalog.astype(np.float64)
-            else:
+            common_dtype = np.result_type(data_catalog.dtype, random_catalog.dtype)
+            if common_dtype not in (np.dtype("float32"), np.dtype("float64")):
                 raise ValueError("The data type of data_catalog and random_catalog should be np.float32 or np.float64")
+            data_catalog = data_catalog.astype(common_dtype, copy=False)
+            random_catalog = random_catalog.astype(common_dtype, copy=False)
+
+    if periodic:
+        if need_data and data_catalog is not None:
+            data_catalog = wrap_periodic_positions(data_catalog, box)
+        if need_random and random_catalog is not None:
+            random_catalog = wrap_periodic_positions(random_catalog, box)
 
     if output_dict is not None:
         output_DD = output_dict.get("DD", None)
@@ -84,7 +107,12 @@ def run_tpCF(data_catalog, random_catalog, sedges, mubin, with_weight, run_parts
         output_DR = None
         output_RR = None
 
-    x_refine_factor, y_refine_factor, z_refine_factor = refine_factors
+    context = {} if pair_metadata is None else dict(pair_metadata)
+    ap_metadata = context.get("ap")
+    inputs = context.get("inputs")
+    data_weights = context.get("data_weights")
+    random_weights = context.get("random_weights")
+
     result_dict = {
         "DD": None,
         "DR": None,
@@ -94,47 +122,65 @@ def run_tpCF(data_catalog, random_catalog, sedges, mubin, with_weight, run_parts
         if run_part == "DD":
             if data_catalog is None:
                 raise ValueError("DD: data_catalog is not set")
-            else:
-                autocorr = True
-                if verbose:
-                    print("Now running DD", flush=True)
-                if with_weight:
-                    DD_result = DDsmu(autocorr, nthreads=nthreads, binfile=sedges, mu_max=1.0, nmu_bins=mubin, X1=data_catalog[:,0], Y1=data_catalog[:,1], Z1=data_catalog[:,2], weights1=data_catalog[:,3], weight_type="pair_product", verbose=verbose, periodic=False, xbin_refine_factor=x_refine_factor, ybin_refine_factor=y_refine_factor, zbin_refine_factor=z_refine_factor)
-                else:
-                    DD_result = DDsmu(autocorr, nthreads=nthreads, binfile=sedges, mu_max=1.0, nmu_bins=mubin, X1=data_catalog[:,0], Y1=data_catalog[:,1], Z1=data_catalog[:,2], verbose=verbose, periodic=False, xbin_refine_factor=x_refine_factor, ybin_refine_factor=y_refine_factor, zbin_refine_factor=z_refine_factor)
-                result_dict["DD"] = DD_result
-                if output_DD is not None:
-                    joblib.dump(DD_result, output_DD)
+            if verbose:
+                print("Now running DD", flush=True)
+            result = call_DDsmu(
+                data_catalog, None, sedges, mubin, with_weight, box,
+                refine_factors=refine_factors, nthreads=nthreads,
+                autocorr=True, verbose=verbose, periodic=periodic, prepared=True,
+            )
+            metadata = build_pair_metadata(
+                "DD", periodic=periodic, boxsize=box, sedges=sedges,
+                mubin=mubin, with_weight=with_weight, ap=ap_metadata,
+                inputs=inputs, data_weights=data_weights,
+                random_weights=random_weights,
+            )
+            result = attach_pair_metadata(result, metadata)
+            result_dict["DD"] = result
+            if output_DD is not None:
+                save_pair_counts(output_DD, result)
 
-        if run_part == "DR":
+        elif run_part == "DR":
             if data_catalog is None or random_catalog is None:
                 raise ValueError("DR: data_catalog or random_catalog is not set")
-            else:
-                if verbose:
-                    print("Now running DR", flush=True)
-                autocorr = False
-                if with_weight:
-                    DR_result = DDsmu(autocorr, nthreads=nthreads, binfile=sedges, mu_max=1.0, nmu_bins=mubin, X1=data_catalog[:,0], Y1=data_catalog[:,1], Z1=data_catalog[:,2], weights1=data_catalog[:,3], X2=random_catalog[:,0], Y2=random_catalog[:,1], Z2=random_catalog[:,2], weights2=random_catalog[:,3], weight_type="pair_product", verbose = verbose, periodic=False, xbin_refine_factor=x_refine_factor, ybin_refine_factor=y_refine_factor, zbin_refine_factor=z_refine_factor)
-                else:
-                    DR_result = DDsmu(autocorr, nthreads=nthreads, binfile=sedges, mu_max=1.0, nmu_bins=mubin, X1=data_catalog[:,0], Y1=data_catalog[:,1], Z1=data_catalog[:,2], X2=random_catalog[:,0], Y2=random_catalog[:,1], Z2=random_catalog[:,2], verbose = verbose, periodic=False, xbin_refine_factor=x_refine_factor, ybin_refine_factor=y_refine_factor, zbin_refine_factor=z_refine_factor)
-                result_dict["DR"] = DR_result
-                if output_DR is not None:
-                    joblib.dump(DR_result, output_DR)
+            if verbose:
+                print("Now running DR", flush=True)
+            result = call_DDsmu(
+                data_catalog, random_catalog, sedges, mubin, with_weight, box,
+                refine_factors=refine_factors, nthreads=nthreads,
+                autocorr=False, verbose=verbose, periodic=periodic, prepared=True,
+            )
+            metadata = build_pair_metadata(
+                "DR", periodic=periodic, boxsize=box, sedges=sedges,
+                mubin=mubin, with_weight=with_weight, ap=ap_metadata,
+                inputs=inputs, data_weights=data_weights,
+                random_weights=random_weights,
+            )
+            result = attach_pair_metadata(result, metadata)
+            result_dict["DR"] = result
+            if output_DR is not None:
+                save_pair_counts(output_DR, result)
 
-        if run_part == "RR":
+        elif run_part == "RR":
             if random_catalog is None:
                 raise ValueError("RR: random_catalog is not set")
-            else:
-                if verbose:
-                    print("Now running RR", flush=True)
-                autocorr = True
-                if with_weight:
-                    RR_result = DDsmu(autocorr, nthreads=nthreads, binfile=sedges, mu_max=1.0, nmu_bins=mubin, X1=random_catalog[:,0], Y1=random_catalog[:,1], Z1=random_catalog[:,2], weights1=random_catalog[:,3], weight_type="pair_product", verbose = verbose, periodic=False, xbin_refine_factor=x_refine_factor, ybin_refine_factor=y_refine_factor, zbin_refine_factor=z_refine_factor)
-                else:
-                    RR_result = DDsmu(autocorr, nthreads=nthreads, binfile=sedges, mu_max=1.0, nmu_bins=mubin, X1=random_catalog[:,0], Y1=random_catalog[:,1], Z1=random_catalog[:,2], verbose = verbose, periodic=False, xbin_refine_factor=x_refine_factor, ybin_refine_factor=y_refine_factor, zbin_refine_factor=z_refine_factor)
-                result_dict["RR"] = RR_result
-                if output_RR is not None:
-                    joblib.dump(RR_result, output_RR)
+            if verbose:
+                print("Now running RR", flush=True)
+            result = call_DDsmu(
+                random_catalog, None, sedges, mubin, with_weight, box,
+                refine_factors=refine_factors, nthreads=nthreads,
+                autocorr=True, verbose=verbose, periodic=periodic, prepared=True,
+            )
+            metadata = build_pair_metadata(
+                "RR", periodic=periodic, boxsize=box, sedges=sedges,
+                mubin=mubin, with_weight=with_weight, ap=ap_metadata,
+                inputs=inputs, data_weights=data_weights,
+                random_weights=random_weights,
+            )
+            result = attach_pair_metadata(result, metadata)
+            result_dict["RR"] = result
+            if output_RR is not None:
+                save_pair_counts(output_RR, result)
     return result_dict
 
 def run_tpCF_mock(mock_catalog, random_catalog, sedges, mubin, with_weight, run_parts=["all"], refine_factors=(2, 2, 1), output_dict=None, nthreads=1, verbose=False):
@@ -251,7 +297,11 @@ def cal_tpCF_from_pairs(
 
         if with_weight:
             if weighted is None:
-                weighted = np.any(raw["weightavg"] != 0)
+                metadata_weighted = pair_weight_mode(raw)
+                if metadata_weighted is not None:
+                    weighted = metadata_weighted
+                else:
+                    weighted = np.any(raw["weightavg"] != 0)
             if weighted:
                 # Corrfunc includes self-pairs in npairs but omits their weight
                 # from the sum represented by raw npairs * weightavg.
@@ -594,8 +644,16 @@ def extract_npairs(result, with_weight, *, allow_zero_fallback=True):
 
         if with_weight:
             weightavg = result['weightavg']
-            if not allow_zero_fallback or np.any(weightavg != 0):
+            if not allow_zero_fallback:
                 npairs = (npairs * weightavg).astype(np.float64, copy=False)
+            else:
+                metadata_weighted = pair_weight_mode(result)
+                if metadata_weighted is True:
+                    npairs = (npairs * weightavg).astype(np.float64, copy=False)
+                elif metadata_weighted is False:
+                    pass
+                elif np.any(weightavg != 0):
+                    npairs = (npairs * weightavg).astype(np.float64, copy=False)
 
         return npairs
     else:

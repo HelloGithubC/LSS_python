@@ -321,21 +321,34 @@ def create_rho(
                 f"weights must have shape ({pos.shape[0]},), got shape {weights.shape}"
             )
 
+    work_pos = np.asarray(pos)
     if boxsize is not None:
         if isinstance(boxsize, (float, int, np.floating, np.integer)):
             boxsize = np.array([boxsize, boxsize, boxsize], dtype=np.float64)
         else:
             boxsize = np.array(boxsize, dtype=np.float64, copy=True)
+        if boxsize.shape != (3,) or np.any(~np.isfinite(boxsize)) or np.any(boxsize <= 0):
+            raise ValueError("boxsize must contain one or three finite positive lengths")
         for i in range(3):
+            if len(pos) == 0:
+                continue
             max_pos = np.max(pos[:, i])
             if max_pos - boxsize[i] > 1.0:
                 raise ValueError(f"pos exceeds boxsize: {max_pos} > {boxsize[i]}")
-            elif max_pos >= boxsize[i]:
-                boxsize[i] = max_pos + 1e-2
+        # Keep the caller's positions for optional output columns, but use
+        # wrapped coordinates for the periodic KDTree and displacements.
+        work_pos = np.array(pos, copy=True)
+        wrapped = np.mod(work_pos[:, :3].astype(np.float64, copy=False), boxsize)
+        wrapped = wrapped.astype(work_pos.dtype, copy=False)
+        overflow = wrapped.astype(np.float64, copy=False) >= boxsize
+        if np.any(overflow):
+            wrapped = wrapped.copy()
+            wrapped[overflow] = 0.0
+        work_pos[:, :3] = wrapped
 
-    kdtree = KDTree(pos, boxsize=boxsize)
+    kdtree = KDTree(work_pos, boxsize=boxsize)
     query_k = k + 1 if ignore_self else k
-    distance_array, index_array = kdtree.query(pos, k=query_k, workers=nthreads)
+    distance_array, index_array = kdtree.query(work_pos, k=query_k, workers=nthreads)
     if query_k == 1:
         distance_array = distance_array[:, None]
         index_array = index_array[:, None]
@@ -354,7 +367,7 @@ def create_rho(
     ).astype(pos.dtype)
 
     if return_drho:
-        dx_array = pos[:, None, :] - pos[index_array]
+        dx_array = work_pos[:, None, :] - work_pos[index_array]
         if boxsize is not None:
             boxsize_arr = np.broadcast_to(
                 np.asarray(boxsize, dtype=np.float64), (3,)

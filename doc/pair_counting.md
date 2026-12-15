@@ -1,11 +1,14 @@
 # Pair-counting system
 
 `LSS_python.pair_counting` contains the counting cores and the surrounding block
-workflow in one file. All public entry points are listed in `__all__`. Jackknife
+workflow in one file. All public entry points are listed in `__all__`. The
+unified Corrfunc wrapper is `LSS_python.corrfunc.call_DDsmu(..., periodic=False)`;
+serial Box measurements, MPI tasks, and resampling cores all use it. Jackknife
 counters in `tpcf.py` use its task builder and counting core; `cov.py` retains
 resampling statistics. The complete `count_pairs_in_blocks` workflow remains a
-separate convenience entry point. Counting uses non-periodic
-`Corrfunc.theory.DDsmu` with the global z line of sight. MPI orchestration is provided separately by
+separate convenience entry point. Counting uses
+`Corrfunc.theory.DDsmu` with the global z line of sight and supports non-periodic
+(default) or periodic pair boundaries. MPI orchestration is provided separately by
 `LSS_python.tpcf_mpi.run_tpCF_mpi`; see [the MPI guide](tpcf_mpi.md). The counting
 cores do not import MPI or apply statistical corrections.
 
@@ -35,7 +38,7 @@ from LSS_python.pair_counting import count_pairs_in_blocks
 
 result = count_pairs_in_blocks(
     data, random, sedges, mubin=4, boxsize=900.0, ngrids=3,
-    with_weight=False, nthreads=1,
+    with_weight=False, nthreads=1, periodic=True,
 )
 dd = result["DD"]["npairs"]
 weighted_dd = result["DD"]["wpairs"]
@@ -43,16 +46,29 @@ dd_normalization = result["DD"]["normalization"]
 ```
 
 The block workflow accepts `(N, 3)` or `(N, 4)` catalogs, fills missing weight
-columns with ones when requested, and uses a common float32/float64 precision.
-Spatial splitting retains global coordinates and empty blocks. Positions must
-lie in `[0, boxsize]`; upper-edge positions belong to the last block. Scalar and
-three-axis box sizes and grid shapes are supported.
+columns with ones when requested, and uses the higher common float32/float64
+precision of the supplied catalogs. `prepare_catalogs(..., periodic=True,
+boxsize=...)` performs finite-value checks and periodic coordinate wrapping once;
+internal block splitting and task counting use `prepared=True` so prepared
+catalogs and blocks are not rescanned per task. Spatial splitting retains global
+coordinates and empty blocks. In non-periodic mode positions must lie in
+`[0, boxsize]`; upper-edge positions belong to the last block. In periodic mode
+coordinates are wrapped into `[0, boxsize)` without modifying the caller's
+array, and upper-edge positions wrap to zero. Scalar and three-axis box sizes
+and grid shapes are supported.
 
 The neighbor stencil requires `sedges[-1] <= min(boxsize / ngrids)`; larger
-separations raise an error. Internal DD/RR tasks use autocorrelation. Each
-unordered cross-block DD/RR task is submitted once, so its workflow multiplicity
-is two. DR keeps both block directions, each with multiplicity one. The core
-merger never infers these rules. `sum_pair_counts` rejects duplicate tasks.
+separations raise an error. Non-periodic tasks use clipped neighbor ranges.
+Periodic tasks use `((c - 1) % n, c, (c + 1) % n)` on each axis and require at
+least three blocks along every axis, so each block has 27 distinct neighbors
+including itself and no neighbor de-duplication is needed. Periodic counting
+also requires `sedges[-1] < min(boxsize) / 2`; with at least three blocks the
+block-width constraint implies this bound. Internal DD/RR tasks use
+autocorrelation. Each unordered cross-block DD/RR task is submitted once, so its
+workflow multiplicity is two. DR keeps both block directions, each with
+multiplicity one. The core merger never infers these rules. `sum_pair_counts`
+rejects duplicate tasks. Every per-task Corrfunc call receives the full
+three-axis box lengths, never block widths or copied mirror particles.
 
 The result includes global DD/DR/RR histogram dictionaries with normalizations,
 binning, geometry, block populations, tasks, and their unscaled `PairCounts`.
@@ -87,12 +103,18 @@ counts = finalize_pair_counts(raw)
 norms = pair_normalizations(d, r, with_weight=True)
 ```
 
-`count_pairs` requires an explicit `autocorr` flag. Autocorrelation requires
-`data2=None`; cross-correlation requires a second catalog. Its inputs must
-already be float32/float64 catalogs of matching precision with finite positions
-and, if enabled, finite weights in the fourth column. It does not fill weights,
-convert precision, impose `[0, boxsize]`, or require non-negative coordinates.
-Use `prepare_catalogs` when input preparation is needed.
+`count_pairs` requires an explicit `autocorr` flag and accepts `periodic=False`
+(default) and `prepared=False`. Autocorrelation requires `data2=None`;
+cross-correlation requires a second catalog. With the default `prepared=False`,
+inputs must already be float32/float64 catalogs of matching precision with finite
+positions and, if enabled, finite weights in the fourth column; periodic mode
+wraps a working copy of the coordinates once into `[0, boxsize)` and requires a
+finite positive scalar or three-axis `boxsize` and
+`sedges[-1] < min(boxsize) / 2`. With `prepared=True`, callers skip per-call
+catalog validation/wrapping because `prepare_catalogs` already prepared the
+coordinates and weights. `call_DDsmu` likewise accepts `prepared=True`; by
+default a direct periodic call wraps once. Use `prepare_catalogs` for shared
+precision, weights, and periodic preparation.
 
 `merge_pair_counts` accepts streams of `(PairCounts, non-negative integer)`
 contributions, grouped by DD/DR/RR. Missing groups are zero. It checks exact bin

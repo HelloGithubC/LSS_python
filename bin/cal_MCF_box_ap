@@ -4,4 +4,5 @@
 from LSS_python.tpcf_ap_cli import main
 
 if __name__ == "__main__":
-    main()
+    import sys
+    sys.exit(main())

@@ -1,4 +1,4 @@
-"""MPI orchestration for non-periodic full, Jackknife and subsample measurements.
+"""MPI orchestration for full (periodic or non-periodic), Jackknife and subsample measurements.
 
 All ranks call run_tpCF_mpi collectively. The designated root prepares spatial
 blocks and tasks; ranks receive the blocks needed by their assigned tasks and
@@ -17,7 +17,7 @@ from time import perf_counter
 import joblib
 import numpy as np
 
-from .corrfunc import call_DDsmu_mocks
+from .corrfunc import call_DDsmu_mocks, normalize_boxsize
 from .pair_counting import (
     PAIR_TYPES,
     PairCounts,
@@ -27,6 +27,7 @@ from .pair_counting import (
     split_catalog_into_blocks,
     sum_pair_counts,
 )
+from .tpcf_cache import attach_pair_metadata, build_pair_metadata, save_pair_counts
 
 
 __all__ = [
@@ -40,11 +41,24 @@ _TRANSFER_CHUNK_BYTES = 256 * 1024**2
 
 
 def _array_layout(array):
-    """Describe a contiguous numeric buffer without including its contents."""
+    """Describe a contiguous numeric buffer, preserving structured dtype metadata."""
     if not array.flags.c_contiguous or array.dtype.hasobject:
         raise ValueError("MPI array transfers require C-contiguous, non-object arrays")
-    dtype = array.dtype.descr if array.dtype.names else array.dtype.str
-    return array.shape, dtype
+    if array.dtype.names:
+        dtype_metadata = None
+        if array.dtype.metadata is not None:
+            dtype_metadata = dict(array.dtype.metadata)
+        return array.shape, array.dtype.descr, dtype_metadata
+    return array.shape, array.dtype.str, None
+
+
+def _layout_dtype(layout):
+    """Reconstruct a dtype from (shape, description, metadata)."""
+    _, dtype_description, dtype_metadata = layout
+    dtype = np.dtype(dtype_description)
+    if dtype_metadata is not None:
+        dtype = np.dtype(dtype, metadata=dtype_metadata)
+    return dtype
 
 
 def _buffer_chunks(array):
@@ -98,8 +112,8 @@ def _distribute_work(comm, packages, root):
             local = packages[root]
         else:
             data, random = (
-                {key: np.empty(shape, dtype=np.dtype(dtype))
-                 for key, (shape, dtype) in layouts.items()}
+                {key: np.empty(layout[0], dtype=_layout_dtype(layout))
+                 for key, layout in layouts.items()}
                 for layouts in (data_layouts, random_layouts)
             )
             local = tasks, data, random
@@ -147,7 +161,7 @@ def _broadcast_result(comm, result, root):
     if rank != root:
         try:
             result = {name: None if layout is None else
-                      np.empty(layout[0], dtype=np.dtype(layout[1]))
+                      np.empty(layout[0], dtype=_layout_dtype(layout))
                       for name, layout in metadata.items()}
         except Exception as exc:
             error = _failure(exc)
@@ -249,6 +263,8 @@ def _count_local_tasks(tasks, data_blocks, random_blocks, config, rank, *, task_
                 task, data_blocks, random_blocks, config["sedges"], config["mubin"],
                 config["with_weight"], config["boxsize"], nthreads=config["nthreads"],
                 refine_factors=config["refine_factors"],
+                periodic=config.get("periodic", False),
+                prepared=config.get("prepared", False),
             )
         else:
             result = task_counter(task, data_blocks, random_blocks, config)
@@ -290,11 +306,13 @@ def _validate_common_inputs(sedges, mubin, with_weight, run_parts,
     return parts, edges, grid
 
 
-def _build_block_packages(data_blocks, random_blocks, grid, parts, size, verbose, root):
+def _build_block_packages(data_blocks, random_blocks, grid, parts, size, verbose, root,
+                          *, periodic=False):
     """Build internal/adjacent block tasks and assign balanced per-rank packages."""
     _log("Building internal and neighboring block-pair tasks ...", verbose, root)
-    tasks = tuple(task for task in build_pair_tasks(data_blocks, random_blocks, grid)
-                  if task.pair_type in parts)
+    tasks = tuple(task for task in build_pair_tasks(
+        data_blocks, random_blocks, grid, periodic=periodic)
+        if task.pair_type in parts)
     if verbose:
         for name in parts:
             selected = [task for task in tasks if task.pair_type == name]
@@ -316,18 +334,26 @@ def _build_block_packages(data_blocks, random_blocks, grid, parts, size, verbose
 
 def _prepare_work(data, random, sedges, mubin, with_weight, run_parts,
                   refine_factors, output_dict, nthreads, verbose, boxsize,
-                  ngrids, size, broadcast_result, root=0):
+                  ngrids, size, broadcast_result, root=0, periodic=False,
+                  pair_metadata=None):
     """Validate root inputs and prepare metadata plus per-rank block packages."""
+    if not isinstance(periodic, (bool, np.bool_)):
+        raise ValueError("periodic must be boolean")
+    periodic = bool(periodic)
     parts, edges, grid = _validate_common_inputs(
         sedges, mubin, with_weight, run_parts, refine_factors, nthreads, ngrids,
     )
-    box = np.asarray(boxsize, dtype=np.float64)
-    if box.ndim == 0:
-        box = np.repeat(box, 3)
-    if box.shape != (3,) or np.any(~np.isfinite(box)) or np.any(box <= 0):
-        raise ValueError("boxsize must contain one or three finite positive lengths")
+    min_blocks = 3 if periodic else 2
+    if np.any(grid < min_blocks):
+        raise ValueError(
+            f"{'periodic' if periodic else 'non-periodic'} MPI box counting "
+            f"requires at least {min_blocks} blocks along each axis"
+        )
+    box = normalize_boxsize(boxsize, required=True)
     if edges[-1] > np.min(box / grid):
         raise ValueError("smax must not exceed the smallest block width")
+    if periodic and edges[-1] >= 0.5 * np.min(box):
+        raise ValueError("periodic pair counting requires smax < min(boxsize) / 2")
 
     need_data = "DD" in parts or "DR" in parts
     need_random = "RR" in parts or "DR" in parts
@@ -337,11 +363,17 @@ def _prepare_work(data, random, sedges, mubin, with_weight, run_parts,
         raise ValueError("requested DR/RR requires random_catalog on root")
     _log("Validating catalog inputs and preparing columns/precision ...", verbose, root)
     if need_data and need_random:
-        data, random = prepare_catalogs(data, random, with_weight=with_weight)
+        data, random = prepare_catalogs(
+            data, random, with_weight=with_weight, periodic=periodic, boxsize=box,
+        )
     elif need_data:
-        data, _ = prepare_catalogs(data, with_weight=with_weight)
+        data, _ = prepare_catalogs(
+            data, with_weight=with_weight, periodic=periodic, boxsize=box,
+        )
     elif need_random:
-        random, _ = prepare_catalogs(random, with_weight=with_weight)
+        random, _ = prepare_catalogs(
+            random, with_weight=with_weight, periodic=periodic, boxsize=box,
+        )
     empty = np.empty((0, 4 if with_weight else 3), dtype=np.float64)
     nblocks = int(np.prod(grid))
     _log(f"Partition: grid={grid.tolist()}, blocks={nblocks:,}, "
@@ -353,7 +385,9 @@ def _prepare_work(data, random, sedges, mubin, with_weight, run_parts,
             continue
         _log(f"Splitting {label}: {len(catalog):,} points, dtype={catalog.dtype} ...", verbose, root)
         started = perf_counter()
-        blocks = split_catalog_into_blocks(catalog, box, grid, with_weight)
+        blocks = split_catalog_into_blocks(
+            catalog, box, grid, with_weight, periodic=periodic, prepared=True,
+        )
         catalogs.append(blocks)
         if verbose:
             populations = np.array([len(block) for block in blocks])
@@ -362,13 +396,20 @@ def _prepare_work(data, random, sedges, mubin, with_weight, run_parts,
                  f"points per block min/mean/max="
                  f"{populations.min():,}/{populations.mean():.1f}/{populations.max():,}", verbose, root)
     data_blocks, random_blocks = catalogs
-    packages = _build_block_packages(data_blocks, random_blocks, grid, parts, size, verbose, root)
+    packages = _build_block_packages(
+        data_blocks, random_blocks, grid, parts, size, verbose, root,
+        periodic=periodic,
+    )
     outputs = {name: None if output_dict is None else output_dict.get(name) for name in parts}
     config = {
         "sedges": edges, "mubin": int(mubin), "with_weight": bool(with_weight),
-        "parts": parts, "boxsize": box, "refine_factors": tuple(refine_factors),
+        "parts": parts, "boxsize": box, "periodic": periodic,
+        "prepared": True,
+        "refine_factors": tuple(refine_factors),
         "nthreads": int(nthreads), "verbose": bool(verbose), "outputs": outputs,
         "broadcast_result": bool(broadcast_result),
+        "attach_metadata": True,
+        "metadata_context": {} if pair_metadata is None else dict(pair_metadata),
     }
     return config, packages
 
@@ -660,12 +701,26 @@ def _execute_tpCF_mpi(caller_name, prepare_fn, task_counter, *, mu_field="mu_max
                 result[name] = _corrfunc_result(
                     counts, mu_field=mu_field, populate_weightavg=populate_weightavg,
                 )
+                if config.get("attach_metadata"):
+                    context = config.get("metadata_context") or {}
+                    metadata = build_pair_metadata(
+                        name, periodic=config["periodic"], boxsize=config["boxsize"],
+                        sedges=config["sedges"], mubin=config["mubin"],
+                        with_weight=config["with_weight"], ap=context.get("ap"),
+                        inputs=context.get("inputs"),
+                        data_weights=context.get("data_weights"),
+                        random_weights=context.get("random_weights"),
+                    )
+                    result[name] = attach_pair_metadata(result[name], metadata)
                 filename = config["outputs"][name]
                 if filename is not None:
                     save_started = perf_counter()
                     _log(f"Saving {name} to {filename} ...", config["verbose"], root)
-                    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-                    joblib.dump(result[name], filename)
+                    if config.get("attach_metadata"):
+                        save_pair_counts(filename, result[name])
+                    else:
+                        Path(filename).parent.mkdir(parents=True, exist_ok=True)
+                        joblib.dump(result[name], filename)
                     _log(f"Saved {name} in {perf_counter() - save_started:.2f}s", config["verbose"], root)
             _log("MPI pair counting complete.", config["verbose"], root)
         except Exception as exc:
@@ -681,13 +736,19 @@ def _execute_tpCF_mpi(caller_name, prepare_fn, task_counter, *, mu_field="mu_max
 def run_tpCF_mpi(data_catalog, random_catalog, sedges, mubin, with_weight,
                  run_parts=("all",), refine_factors=(2, 2, 1), output_dict=None,
                  nthreads=1, verbose=False, *, boxsize, ngrids,
-                 mpicomm=None, root=0, broadcast_result=False):
+                 mpicomm=None, root=0, broadcast_result=False,
+                 periodic=False, pair_metadata=None):
     """Collectively compute run_tpCF-compatible DD/DR/RR using MPI block tasks.
 
     All ranks must call this function with the same communicator and root. Other
     configuration and catalogs are taken only from root; non-root catalogs may
-    be None. boxsize and ngrids describe the non-periodic [0, boxsize] partition,
-    with smax <= min(boxsize / ngrids). nthreads is the OpenMP count per rank.
+    be None. boxsize and ngrids describe the [0, boxsize] partition, with
+    smax <= min(boxsize / ngrids). Non-periodic mode requires at least two blocks
+    per axis; periodic mode requires at least three blocks per axis, wraps a
+    working copy of catalog coordinates into [0, boxsize), and counts periodic
+    DD/DR/RR pairs. ``pair_metadata`` may supply input identities, effective
+    weight configurations, and AP geometry for saved/returned metadata.
+    nthreads is the OpenMP count per rank.
 
     Requested entries are default Corrfunc structured arrays; unused entries are
     None. Only root returns the dictionary, unless broadcast_result=True. Other
@@ -708,7 +769,8 @@ def run_tpCF_mpi(data_catalog, random_catalog, sedges, mubin, with_weight,
         lambda size: _prepare_work(
             data_catalog, random_catalog, sedges, mubin, with_weight, run_parts,
             refine_factors, output_dict, nthreads, verbose, boxsize, ngrids,
-            size, broadcast_result, root=root,
+            size, broadcast_result, root=root, periodic=periodic,
+            pair_metadata=pair_metadata,
         ),
         None,
         mu_field="mu_max",
@@ -776,7 +838,7 @@ def _gather_array_maps(comm, local, root):
                     raise ValueError("Duplicate resampling task results")
                 seen.update(mapping)
                 received.append(local if source == root else {
-                    key: None if layout is None else np.empty(layout[0], dtype=np.dtype(layout[1]))
+                    key: None if layout is None else np.empty(layout[0], dtype=_layout_dtype(layout))
                     for key, layout in mapping.items()
                 })
         except Exception as exc:

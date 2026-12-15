@@ -15,7 +15,7 @@ from itertools import product
 
 import numpy as np
 
-from .corrfunc import call_DDsmu
+from .corrfunc import call_DDsmu, normalize_boxsize, wrap_periodic_positions
 
 
 __all__ = [
@@ -99,7 +99,7 @@ class PairTask:
 
 def count_pairs(data1, data2=None, *, autocorr, sedges, mubin,
                 with_weight=False, boxsize=None, nthreads=1,
-                refine_factors=(2, 2, 1)):
+                refine_factors=(2, 2, 1), periodic=False, prepared=False):
     """Count one supplied point set or point-set pair and return PairCounts.
 
     ``autocorr=True`` requires data2=None; otherwise data2 is required. Inputs
@@ -111,27 +111,45 @@ def count_pairs(data1, data2=None, *, autocorr, sedges, mubin,
     edges, muedges = _binning(sedges, mubin)
     if not isinstance(autocorr, (bool, np.bool_)):
         raise ValueError("autocorr must be boolean")
+    if not isinstance(periodic, (bool, np.bool_)):
+        raise ValueError("periodic must be boolean")
+    if not isinstance(prepared, (bool, np.bool_)):
+        raise ValueError("prepared must be boolean")
+    periodic = bool(periodic)
+    prepared = bool(prepared)
     if autocorr and data2 is not None:
         raise ValueError("data2 must be None for autocorrelation")
     if not autocorr and data2 is None:
         raise ValueError("data2 is required for cross-correlation")
+    if periodic:
+        box = normalize_boxsize(boxsize, required=True)
+        if edges[-1] >= 0.5 * np.min(box):
+            raise ValueError("periodic pair counting requires smax < min(boxsize) / 2")
+    else:
+        box = None if boxsize is None else normalize_boxsize(boxsize)
     _positive_integer(nthreads, "nthreads")
     if len(refine_factors) != 3:
         raise ValueError("refine_factors must contain three positive integers")
     for factor in refine_factors:
         _positive_integer(factor, "refine_factors")
-    data1 = _count_catalog(data1, with_weight)
-    if not autocorr:
-        data2 = _count_catalog(data2, with_weight)
-        if data1.dtype != data2.dtype:
-            raise ValueError("catalog precisions must match; use prepare_catalogs first")
+    if not prepared:
+        data1 = _count_catalog(data1, with_weight)
+        if periodic:
+            data1 = wrap_periodic_positions(data1, box)
+        if not autocorr:
+            data2 = _count_catalog(data2, with_weight)
+            if periodic:
+                data2 = wrap_periodic_positions(data2, box)
+            if data1.dtype != data2.dtype:
+                raise ValueError("catalog precisions must match; use prepare_catalogs first")
     shape = (len(edges) - 1, mubin)
     if len(data1) == 0 or (not autocorr and len(data2) == 0):
         return PairCounts(np.zeros(shape, dtype=np.uint64), np.zeros(shape),
                           edges, muedges, with_weight)
     result = call_DDsmu(
-        data1, data2, edges, mubin, with_weight, boxsize,
+        data1, data2, edges, mubin, with_weight, box,
         refine_factors=refine_factors, nthreads=nthreads, autocorr=autocorr,
+        periodic=periodic, prepared=prepared or periodic,
     )
     npairs = result["npairs"].reshape(shape)
     wpairs = npairs.astype(np.float64)
@@ -211,12 +229,20 @@ def _count_catalog(data, with_weight):
     return data
 
 
-def prepare_catalogs(data, random=None, *, with_weight=False):
+def prepare_catalogs(data, random=None, *, with_weight=False,
+                     periodic=False, boxsize=None):
     """Prepare a catalog pair with common precision and optional unit weights.
 
     Return (data, random), retaining None when no second catalog is supplied.
-    No spatial range is imposed. Preparation never edits the input arrays.
+    Full-catalog precision uses the higher float32/float64 precision of the
+    supplied catalogs. With ``periodic=True`` coordinates are wrapped once into
+    [0, boxsize) here, so counting cores can use the prepared catalogs without
+    rescanning coordinates per task. Preparation never edits the input arrays.
     """
+    if not isinstance(periodic, (bool, np.bool_)):
+        raise ValueError("periodic must be boolean")
+    periodic = bool(periodic)
+    box = normalize_boxsize(boxsize, required=periodic) if periodic else None
     catalogs = [np.asarray(data)]
     if random is not None:
         catalogs.append(np.asarray(random))
@@ -233,7 +259,10 @@ def prepare_catalogs(data, random=None, *, with_weight=False):
         catalog = np.asarray(catalog, dtype=dtype)
         if with_weight and catalog.shape[1] == 3:
             catalog = np.column_stack((catalog, np.ones(len(catalog), dtype=dtype)))
-        prepared.append(_count_catalog(catalog, with_weight))
+        catalog = _count_catalog(catalog, with_weight)
+        if periodic:
+            catalog = wrap_periodic_positions(catalog, box)
+        prepared.append(catalog)
     return prepared[0], prepared[1] if random is not None else None
 
 
@@ -256,15 +285,26 @@ def _geometry(boxsize, ngrids):
     return box, _grid_shape(ngrids)
 
 
-def split_catalog_into_blocks(data, boxsize, ngrids, with_weight=False):
+def split_catalog_into_blocks(data, boxsize, ngrids, with_weight=False, *,
+                              periodic=False, prepared=False):
     """Return C-ordered blocks with global coordinates, retaining empty blocks.
 
-    Only this spatial workflow requires positions in [0, boxsize]. Upper-edge
-    positions belong to the last block. Missing weights are filled with ones.
+    Non-periodic roles require positions in [0, boxsize]; upper-edge positions
+    belong to the last block. Periodic roles wrap coordinates once during
+    preparation unless ``prepared=True`` already supplies wrapped catalogs.
+    Missing weights are filled with ones.
     """
     box, shape = _geometry(boxsize, ngrids)
-    data, _ = prepare_catalogs(data, with_weight=with_weight)
-    if np.any((data[:, :3] < 0) | (data[:, :3] > box)):
+    if not isinstance(periodic, (bool, np.bool_)):
+        raise ValueError("periodic must be boolean")
+    if not isinstance(prepared, (bool, np.bool_)):
+        raise ValueError("prepared must be boolean")
+    periodic = bool(periodic)
+    if not prepared:
+        data, _ = prepare_catalogs(
+            data, with_weight=with_weight, periodic=periodic, boxsize=box,
+        )
+    if not periodic and np.any((data[:, :3] < 0) | (data[:, :3] > box)):
         raise ValueError("non-periodic block positions must lie within [0, boxsize]")
     cells = np.floor(data[:, :3] / (box / np.asarray(shape))).astype(np.int64)
     cells = np.minimum(cells, np.asarray(shape) - 1)
@@ -311,13 +351,20 @@ def get_neighbors(idx, n):
     return neighbors
 
 
-def build_pair_tasks(data_blocks, random_blocks, ngrids):
+def build_pair_tasks(data_blocks, random_blocks, ngrids, *, periodic=False):
     """Describe internal/adjacent tasks without running Corrfunc.
 
-    The caller enforces smax <= min(boxsize / ngrids). DD/RR unordered block
-    pairs occur once; DR retains both block directions. Empty inputs are skipped.
+    The caller enforces smax <= min(boxsize / ngrids). Periodic mode requires
+    at least three blocks along each axis so that the wrap-around stencil has
+    distinct neighbors. DD/RR unordered block pairs occur once; DR retains both
+    block directions. Empty inputs are skipped.
     """
+    if not isinstance(periodic, (bool, np.bool_)):
+        raise ValueError("periodic must be boolean")
+    periodic = bool(periodic)
     shape = _grid_shape(ngrids)
+    if periodic and any(n < 3 for n in shape):
+        raise ValueError("periodic pair counting requires at least 3 blocks along each axis")
     nblocks = int(np.prod(shape))
     if len(data_blocks) != nblocks or len(random_blocks) != nblocks:
         raise ValueError("block lists must match ngrids")
@@ -331,7 +378,13 @@ def build_pair_tasks(data_blocks, random_blocks, ngrids):
             if len(block) == 0:
                 continue
             cell = np.unravel_index(first, shape)
-            ranges = [range(max(0, c - 1), min(n, c + 2)) for c, n in zip(cell, shape)]
+            if periodic:
+                ranges = [
+                    ((c - 1) % n, c, (c + 1) % n)
+                    for c, n in zip(cell, shape)
+                ]
+            else:
+                ranges = [range(max(0, c - 1), min(n, c + 2)) for c, n in zip(cell, shape)]
             for neighbor in product(*ranges):
                 second = int(np.ravel_multi_index(neighbor, shape))
                 if pair_type != "DR" and second < first:
@@ -342,14 +395,20 @@ def build_pair_tasks(data_blocks, random_blocks, ngrids):
 
 
 def count_pair_task(task, data_blocks, random_blocks, sedges, mubin,
-                    with_weight, boxsize, nthreads=1, refine_factors=(2, 2, 1)):
-    """Select task inputs and return (task, raw PairCounts), without scaling."""
+                    with_weight, boxsize, nthreads=1, refine_factors=(2, 2, 1),
+                    *, periodic=False, prepared=False):
+    """Select task inputs and return (task, raw PairCounts), without scaling.
+
+    ``prepared=True`` skips per-task validation and coordinate wrapping when
+    the caller already prepared and partitioned the catalogs.
+    """
     first_blocks = random_blocks if task.pair_type == "RR" else data_blocks
     second_blocks = data_blocks if task.pair_type == "DD" else random_blocks
     counts = count_pairs(
         first_blocks[task.first], None if task.autocorr else second_blocks[task.second],
         autocorr=task.autocorr, sedges=sedges, mubin=mubin, with_weight=with_weight,
         boxsize=boxsize, nthreads=nthreads, refine_factors=refine_factors,
+        periodic=periodic, prepared=prepared,
     )
     return task, counts
 
@@ -406,27 +465,41 @@ def finalize_pair_counts(counts):
 # Complete experimental workflow; existing production paths do not call it.
 
 def count_pairs_in_blocks(data, random, sedges, mubin, boxsize, ngrids,
-                          with_weight=False, nthreads=1, refine_factors=(2, 2, 1)):
+                          with_weight=False, nthreads=1, refine_factors=(2, 2, 1),
+                          *, periodic=False):
     """Run the serial adjacent-block workflow and return complete DD/DR/RR.
 
-    The largest separation must not exceed the smallest block width. Global
-    histogram dictionaries contain npairs, finalized wpairs, and normalization.
-    Other fields record binning, geometry, populations, tasks, and their raw
+    The largest separation must not exceed the smallest block width. Periodic
+    mode requires at least three blocks along each axis. Global histogram
+    dictionaries contain npairs, finalized wpairs, and normalization. Other
+    fields record binning, geometry, populations, tasks, and their raw
     PairCounts. Normalizations exclude self-pairs; native zero-bin self-pairs
     remain in the histograms and require separate physical-estimator handling.
     """
+    if not isinstance(periodic, (bool, np.bool_)):
+        raise ValueError("periodic must be boolean")
+    periodic = bool(periodic)
     box, shape = _geometry(boxsize, ngrids)
     edges, muedges = _binning(sedges, mubin)
     if edges[-1] > np.min(box / np.asarray(shape)):
         raise ValueError("smax must not exceed the smallest block width for adjacent-block counting")
+    if periodic and any(n < 3 for n in shape):
+        raise ValueError("periodic pair counting requires at least 3 blocks along each axis")
     _positive_integer(nthreads, "nthreads")
-    data, random = prepare_catalogs(data, random, with_weight=with_weight)
-    data_blocks = split_catalog_into_blocks(data, box, shape, with_weight)
-    random_blocks = split_catalog_into_blocks(random, box, shape, with_weight)
-    tasks = build_pair_tasks(data_blocks, random_blocks, shape)
+    data, random = prepare_catalogs(
+        data, random, with_weight=with_weight, periodic=periodic, boxsize=box,
+    )
+    data_blocks = split_catalog_into_blocks(
+        data, box, shape, with_weight, periodic=periodic, prepared=True,
+    )
+    random_blocks = split_catalog_into_blocks(
+        random, box, shape, with_weight, periodic=periodic, prepared=True,
+    )
+    tasks = build_pair_tasks(data_blocks, random_blocks, shape, periodic=periodic)
     task_counts = dict(count_pair_task(
         task, data_blocks, random_blocks, edges, mubin, with_weight, box,
         nthreads=nthreads, refine_factors=refine_factors,
+        periodic=periodic, prepared=True,
     ) for task in tasks)
     merged = sum_pair_counts(task_counts.items(), edges, mubin, with_weight)
     counts = finalize_pair_counts(merged)
@@ -435,6 +508,7 @@ def count_pairs_in_blocks(data, random, sedges, mubin, boxsize, ngrids,
     counts.update({
         "sedges": edges.copy(), "muedges": muedges,
         "boxsize": box.copy(), "ngrids": np.asarray(shape),
+        "periodic": periodic,
         "with_weight": bool(with_weight), "tasks": tasks, "task_counts": task_counts,
         "block_sizes": {"data": np.array([len(block) for block in data_blocks]),
                         "random": np.array([len(block) for block in random_blocks])},

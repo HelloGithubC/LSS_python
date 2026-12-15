@@ -1,9 +1,11 @@
 # MPI pair counting for run_tpCF
 
-`LSS_python.tpcf_mpi.run_tpCF_mpi` is a separate MPI entry point for non-periodic
-Cartesian DD/DR/RR counting. It uses the cores and block tools in
-`LSS_python.pair_counting`. The command-line box workflow is available separately
-as `bin/cal_MCF_box_mpi`.
+`LSS_python.tpcf_mpi.run_tpCF_mpi` is a separate MPI entry point for Cartesian
+DD/DR/RR counting with optional periodic boundaries. It uses the cores and block
+tools in `LSS_python.pair_counting` and the shared
+`LSS_python.corrfunc.call_DDsmu` wrapper. The command-line box workflow is
+available separately as `bin/cal_MCF_box_mpi` (and `bin/cal_MCF_box` for serial
+measurements).
 
 ## Install and call collectively
 
@@ -29,7 +31,7 @@ random = np.load("random.npy") if comm.rank == 0 else None
 result = run_tpCF_mpi(
     data, random, np.linspace(0.5, 200.0, 5), 4, False,
     boxsize=900.0, ngrids=3, mpicomm=comm,
-    nthreads=4,
+    nthreads=4, periodic=True,
     output_dict={"DD": "pairs/DD.pkl", "DR": "pairs/DR.pkl", "RR": "pairs/RR.pkl"},
 )
 if comm.rank == 0:
@@ -62,7 +64,7 @@ From the repository root, run:
 
 ```sh
 mpiexec -n 4 python bin/cal_MCF_box_mpi data.npy random.npy 4 \
-  --boxsize 900 --ngrids 3 \
+  --boxsize 900 --ngrids 3 --periodic \
   -smin 0.5 -smax 150 -sbin 150 -mubin 120 \
   --with_weight --save_dd_dr \
   --dd_filename results/DD.pkl --dr_filename results/DR.pkl \
@@ -75,26 +77,74 @@ threads each. The additional required options `--boxsize` and `--ngrids` each
 accept one value or three axis values, for example `--boxsize 900 780 660
 --ngrids 2 3 2`. The same block-width restriction applies.
 
+Pair counting is non-periodic by default. `--periodic` switches only DD/DR/RR
+counting to periodic boundaries; marks remain periodic in both modes.
+Non-periodic MPI box runs require at least two blocks along each axis
+(`--ngrids 1 4 4` is rejected). Periodic MPI box runs require at least three
+blocks along each axis (`--ngrids 2 4 4` and `--ngrids 1 4 4` are rejected), so
+the wrap-around stencil has distinct neighbors without de-duplication. The MPI
+rank count is independent of `--ngrids`; one rank remains valid with a legal
+grid. Serial `cal_MCF_box` also accepts `--periodic`; it requires `--boxsize`
+(one or three values) in that mode and requires
+`smax < min(boxsize) / 2`.
+
 Only rank zero loads catalogs and cached counts, selects work, calls the existing
 `cal_tpCF_from_pairs` estimator, and writes outputs. All ranks receive skip/error
 decisions and collectively participate in any required counting. Final tpCF
 results keep the existing estimator's normalization and zero-separation handling.
 
-Cache and output paths are supplied on the command line.
+Cache and output paths are supplied on the command line for `cal_MCF_box`,
+`cal_MCF_box_mpi`, `cal_MCF_box_ap`, and `cal_MCF_box_ap_mpi`; no implicit
+`/tmp`-style or working-directory default cache files are read or written.
 
-- `--rr_filename` is required. A full run also requires `--tpcf_filename`.
-- `--dd_filename` and `--dr_filename` opt into reuse of the corresponding counts.
-  `--save_dd_dr` requires both paths and saves newly computed counts there.
-  Existing DD/DR/RR files at the supplied paths are reused when their respective
-  force flags are absent.
-- An existing tpCF output skips the whole run unless `-force` is set. `-force`
-  recomputes DD, DR, and tpCF; add `--force_rr` to recompute RR as well.
-- `--only_run_rr` needs only the RR output path and ignores the positional data
-  filename. It skips an existing RR output unless `--force_rr` is supplied.
+- `--rr_filename` is required. A full run also requires `--tpcf_filename`;
+  serial `cal_MCF_box` requires the same explicit paths.
+- `--dd_filename` and `--dr_filename` are optional. If omitted, that count is
+  computed in memory and never written. If supplied, an existing compatible file
+  can be reused even without `--save_dd_dr`.
+- `--save_dd_dr` requires both DD and DR paths and saves newly computed counts
+  there; `-force` without `--save_dd_dr` recomputes DD/DR in memory without
+  overwriting existing DD/DR files.
+- An existing compatible tpCF output skips the whole run unless `-force` is
+  set. `-force` recomputes DD, DR, and tpCF; add `--force_rr` to recompute RR as
+  well. `--only_run_rr` (ordinary Box CLIs only) needs only the RR output path,
+  ignores the data filename, and skips an existing RR output unless
+  `--force_rr` is supplied.
 
-Cache selection uses filenames and force flags; it does not establish whether a
-cache was produced from the current catalogs, binning, or weight settings. Set
-the corresponding force flags or choose new output paths when those inputs change.
+Pair-count files remain NumPy structured arrays loaded directly by `joblib`.
+Metadata is stored under `dtype.metadata["LSS_python"]` (format version,
+pair type, periodic flag/effective three-axis box, separation/mu binning,
+weight mode and effective role weight settings, AP geometry, and recorded input
+identity). Final tpCF dictionaries add one `measurement_metadata` key containing
+the periodic/mark contract, effective box, AP details, Landy–Szalay estimator
+identity, binning, weights, and recorded inputs; existing consumers such as
+`xismu._read_from_BINARY` continue reading the existing keys. Weight-mode reads
+prefer `metadata["weights"]["with_weight"]` (including explicit false) and only
+fall back to the old all-zero `weightavg` heuristic for unmarked legacy arrays.
+
+An existing final tpCF file is skipped by path existence unless `-force` is set;
+its contents are not deserialized or validated, and the caller manages unique
+output names. Before reusing a supplied DD/DR/RR file, the CLIs compare only the
+scientific definition: pair type, periodic flag/effective periodic box,
+separation and mu binning (strict equality), whether weights were enabled,
+strict AP parameters/geometry, Data mark configuration for DD/DR, and Random
+effective weight configuration for DR/RR. RR ignores all Data identity and mark
+configuration, so different Data marks sharing one Random can reuse RR. File
+paths, sizes, and mtimes are recorded for traceability but are not compatibility
+conditions; MPI rank count, OpenMP thread count, and legal `ngrids` also do not
+invalidate a cache. Mismatches report the path, conflicting fields, cached and
+requested values, and the corresponding force flag; incompatible files are not
+silently overwritten. Legacy non-periodic files without metadata are reused
+with a warning after checking exact separation edges and allowing relative
+roundoff of up to `1e-12` in mu edges. Legacy caches are rejected for
+periodic measurements. MPI broadcasts structured result arrays with their dtype
+metadata restored, so root and peer results agree.
+
+Box serial, MPI, and AP catalogs use a common float32/float64 precision chosen
+by the higher-precision input (`np.result_type` semantics); RR-only uses the
+Random catalog's own precision without reading Data. Coordinate wrapping and
+finite-value validation run once during catalog preparation; counting cores and
+MPI block tasks receive the prepared catalogs without rescanning every block.
 
 With `--with_weight`, existing fourth-column weights are retained and missing
 weight columns receive ones. `--set_weight_to_one` forces both catalogs' enabled
@@ -133,7 +183,8 @@ MPI-specific keyword arguments are:
 
 | Argument | Meaning |
 | --- | --- |
-| `boxsize`, `ngrids` | Required scalar or three-axis box lengths and grid divisions |
+| `boxsize`, `ngrids` | Required scalar or three-axis box lengths and grid divisions; periodic mode requires >=3 blocks per axis and non-periodic mode >=2 |
+| `periodic=False` | Switch DD/DR/RR counting to periodic full-box boundaries |
 | `mpicomm=None` | Defaults to `MPI.COMM_WORLD`; subcommunicators are supported |
 | `root=0` | Rank that provides inputs, receives results, and writes files |
 | `broadcast_result=False` | If true, return the complete result on every rank |
@@ -170,8 +221,13 @@ correction is applied. Native zero-bin self-pairs are retained. This preserves
 the complete-result compatibility convention in existing consumers rather than
 triggering it on partial rank results.
 
-Positions must lie in `[0, boxsize]`. The 26-neighbor stencil requires
-`smax <= min(boxsize / ngrids)`. This implementation distributes block tasks; it
+Non-periodic positions must lie in `[0, boxsize]`; periodic positions are
+wrapped into `[0, boxsize)` on a working copy. The 26-neighbor stencil requires
+`smax <= min(boxsize / ngrids)`. Periodic mode requires at least three blocks
+along each axis (so the modulo-neighbor stencil is distinct) and therefore also
+satisfies `smax < min(boxsize) / 2`. Block tasks retain global coordinates and
+pass full-box three-axis lengths to Corrfunc; no mirror particles are created.
+This implementation distributes block tasks; it
 does not use a fully distributed catalog reader or fine-grained halo exchange.
 Root holds the input catalogs, and a block may be replicated to several ranks
 when their tasks require it. The communication benefit therefore depends on
@@ -476,8 +532,15 @@ mpiexec -n 4 python bin/cal_MCF_box_ap_mpi data.npy random.npy 4 \
   -rr results/ap_rr.pkl -tpcf results/ap_tpcf.pkl
 ```
 
-The AP arguments, weight options, and explicit output and cache paths follow
-`cal_MCF_box_ap`. The additional `--ngrids` accepts one or three positive
-integers. The separation maximum must fit within the smallest transformed block.
-Mixed float32 and float64 catalogs are promoted to float64 before AP conversion,
-with a warning identifying the promoted input.
+The AP arguments, weight options, `--periodic`, and explicit output/cache paths
+follow `cal_MCF_box_ap`. The additional `--ngrids` accepts one or three positive
+integers and obeys the same per-axis minimum (2 non-periodic, 3 periodic) as
+`cal_MCF_box_mpi`. Pair-counting geometry and cache checks use the AP-transformed
+three-axis box lengths; the separation maximum must fit within the smallest
+transformed block, and periodic mode also requires
+`smax < min(transformed box) / 2`. AP marks are always recomputed in the
+transformed periodic box using wrapped coordinates, independently of
+`--periodic`, while non-periodic pair counting retains the original AP
+coordinates. Fixed-radius marks still require `r < min(L_i) / 2`. Mixed
+float32 and float64 catalogs are promoted to float64 before AP conversion, with
+a warning identifying the promoted input.

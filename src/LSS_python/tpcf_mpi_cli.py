@@ -8,6 +8,7 @@ import joblib
 import numpy as np
 
 from .measurement_weights import attach_weight_metadata
+from .tpcf_cache import plan_pair_cache, save_tpcf_result
 
 
 def root_control(comm, prepare):
@@ -34,46 +35,60 @@ def root_control(comm, prepare):
     return state, control, None
 
 
-def prepare_cache(args):
+def prepare_cache(args, expected_metadata=None):
     """Select reusable pair counts and outputs on the root rank."""
-    rr_path = Path(args.rr_filename)
     state = {"data": None, "random": None, "counts": {}, "parts": [], "outputs": {}, "skip": None}
     print("[1/4] Checking cached results ...", flush=True)
-    if args.only_run_rr and rr_path.exists() and not args.force_rr:
-        state["skip"] = f"RR file {rr_path} exists, skipping"
-        return state
-    if not args.only_run_rr:
-        tpcf_path = Path(args.tpcf_filename)
-        if tpcf_path.exists() and not args.force:
-            state["skip"] = f"tpCF result {tpcf_path} exists, skipping"
+    if expected_metadata is None:
+        # Mock workflow retains its existing cache policy and formats.
+        rr_path = Path(args.rr_filename)
+        if args.only_run_rr and rr_path.exists() and not args.force_rr:
+            state["skip"] = f"RR file {rr_path} exists, skipping"
             return state
+        if not args.only_run_rr:
+            tpcf_path = Path(args.tpcf_filename)
+            if tpcf_path.exists() and not args.force:
+                state["skip"] = f"tpCF result {tpcf_path} exists, skipping"
+                return state
+        if args.only_run_rr:
+            state["parts"] = ["RR"]
+            state["outputs"]["RR"] = rr_path
+            if args.verbose:
+                print(f"       RR: {'forced recomputation' if args.force_rr else 'cache missing'} "
+                      f"-> {rr_path}", flush=True)
+        else:
+            for name, filename, force in (
+                ("DD", args.dd_filename, args.force),
+                ("DR", args.dr_filename, args.force),
+                ("RR", rr_path, args.force_rr),
+            ):
+                if filename is not None and filename.exists() and not force:
+                    print(f"Loading existing {name} from {filename}", flush=True)
+                    started = perf_counter()
+                    state["counts"][name] = joblib.load(filename)
+                    if args.verbose:
+                        print(f"       {name} cache loaded in {perf_counter() - started:.2f}s", flush=True)
+                else:
+                    state["parts"].append(name)
+                    if name == "RR" or args.save_dd_dr:
+                        state["outputs"][name] = filename
+                    if args.verbose:
+                        print(f"       {name}: {'forced recomputation' if force else 'cache missing'}; "
+                              f"save={state['outputs'].get(name, 'disabled')}", flush=True)
+        return state
 
-    if args.only_run_rr:
-        state["parts"] = ["RR"]
-        state["outputs"]["RR"] = rr_path
-        if args.verbose:
-            print(f"       RR: {'forced recomputation' if args.force_rr else 'cache missing'} "
-                  f"-> {rr_path}", flush=True)
-    else:
-        for name, filename, force in (
-            ("DD", args.dd_filename, args.force),
-            ("DR", args.dr_filename, args.force),
-            ("RR", rr_path, args.force_rr),
-        ):
-            if filename is not None and filename.exists() and not force:
-                print(f"Loading existing {name} from {filename}", flush=True)
-                started = perf_counter()
-                state["counts"][name] = joblib.load(filename)
-                if args.verbose:
-                    print(f"       {name} cache loaded in {perf_counter() - started:.2f}s", flush=True)
-            else:
-                state["parts"].append(name)
-                if name == "RR" or args.save_dd_dr:
-                    state["outputs"][name] = filename
-                if args.verbose:
-                    print(f"       {name}: {'forced recomputation' if force else 'cache missing'}; "
-                          f"save={state['outputs'].get(name, 'disabled')}", flush=True)
-
+    pair_paths = {
+        "DD": args.dd_filename,
+        "DR": args.dr_filename,
+        "RR": Path(args.rr_filename),
+    }
+    plan = plan_pair_cache(
+        pair_paths, expected_metadata,
+        force=args.force, force_rr=args.force_rr,
+        save_dd_dr=args.save_dd_dr, only_run_rr=args.only_run_rr,
+        verbose=args.verbose,
+    )
+    state.update(plan)
     return state
 
 
@@ -113,6 +128,11 @@ def run_measurement(args, prepare_run, print_configuration, *, mock=False, ap=Fa
             print(f"[3/4] Computing {', '.join(control['parts'])} using {comm.Get_size()} MPI ranks "
                   f"and {args.nthreads} threads per rank", flush=True)
         try:
+            extra = {}
+            if not mock:
+                extra["boxsize"] = state["boxsize"] if ap and rank == 0 else args.boxsize
+                extra["periodic"] = bool(getattr(args, "periodic", False))
+                extra["pair_metadata"] = state.get("metadata_context") if rank == 0 else None
             result = count_pairs(
                 state["data"] if rank == 0 else None,
                 state["random"] if rank == 0 else None,
@@ -121,7 +141,7 @@ def run_measurement(args, prepare_run, print_configuration, *, mock=False, ap=Fa
                 output_dict=state["outputs"] if rank == 0 else None,
                 nthreads=args.nthreads, verbose=args.verbose,
                 ngrids=args.ngrids, mpicomm=comm,
-                **({} if mock else {"boxsize": state["boxsize"] if ap and rank == 0 else args.boxsize}),
+                **extra,
             )
         except Exception as exc:
             if rank == 0:
@@ -156,10 +176,13 @@ def run_measurement(args, prepare_run, print_configuration, *, mock=False, ap=Fa
                 filename = Path(args.tpcf_filename)
                 print(f"       Saving tpCF result to {filename} ...", flush=True)
                 started = perf_counter()
-                filename.parent.mkdir(parents=True, exist_ok=True)
                 if not ap:
                     attach_weight_metadata(result, args)
-                joblib.dump(result, filename)
+                if mock:
+                    filename.parent.mkdir(parents=True, exist_ok=True)
+                    joblib.dump(result, filename)
+                else:
+                    save_tpcf_result(filename, result, state.get("tpcf_metadata"))
                 print(f"Saved tpCF result to {filename}", flush=True)
                 if args.verbose:
                     print(f"       Save finished in {perf_counter() - started:.2f}s", flush=True)

@@ -91,7 +91,10 @@ def _compare_pair(actual, expected, weighted):
 
 
 def _compare_xi(actual, expected):
-    metadata = {"weight_method", "weight_power", "weight_token", "weight_set_one"}
+    metadata = {
+        "weight_method", "weight_power", "weight_token", "weight_set_one",
+        "measurement_metadata",
+    }
     assert set(actual) - metadata == set(expected)
     assert metadata <= set(actual)
     assert actual["weight_method"] == ("n30" if actual["with_weight"] else None)

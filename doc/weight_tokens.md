@@ -246,7 +246,7 @@ assert an exact dictionary key set must allow these four additional fields.
 Enabled gn results additionally have `gradient_divide_by_rho`, recording the
 explicitly selected normalization convention. n/r and unweighted results retain
 the existing four-field metadata layout.
-No pair-count cache policy, cache naming or AP computation is changed.
+The weight-token change itself did not change pair-count cache policy; the later Box periodic/cache refactor is documented in `doc/tpcf_mpi.md` and `doc/pair_counting.md`.
 
 The shared implementation is
 `/mnt/xiaodong/xiaoliang/software/LSS_python/src/LSS_python/measurement_weights.py`.
