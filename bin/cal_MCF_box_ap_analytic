@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Serial AP-transformed periodic-box analytic-RR two-point correlation entry point.
+
+Applies Alcock-Paczyński conversion to the data catalog, optionally recomputes
+marks on the transformed periodic box, and measures xi(s, mu) = DD / RR_analytic - 1.
+The CLI contract and shared workflow live in LSS_python.tpcf_analytic_cli.
+"""
+
+import sys
+
+from LSS_python.tpcf_analytic_cli import main_ap
+
+if __name__ == "__main__":
+    sys.exit(main_ap())

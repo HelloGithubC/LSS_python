@@ -1,9 +1,8 @@
 # Periodic-box tpCF with analytic RR
 
-`bin/cal_MCF_box_analytic` measures the two-point correlation function
-`xi(s, mu)` in a periodic simulation box without a random catalog. DD pairs are
-counted with `Corrfunc.theory.DDsmu` through
-`LSS_python.tpcf.run_tpCF(..., periodic=True)`; RR is the exact uniform
+The analytic-RR measurement of the two-point correlation function `xi(s, mu)`
+in a periodic simulation box needs no random catalog. DD pairs are counted with
+`Corrfunc.theory.DDsmu` through periodic pair counting; RR is the exact uniform
 expectation for a periodic catalog. The estimator is
 
 ```
@@ -13,9 +12,17 @@ xi(s, mu) = DD / RR_analytic - 1.
 No DR histogram and no Landy-Szalay terms are involved: taking uniform
 expectations for DR and RR in Landy-Szalay reduces it to exactly this form.
 
-Like `cal_MCF_box`, this command returns the unweighted correlation xi by default
-and the mark-weighted correlation W with `--with_weight`. The selected correlation
-is stored in `tpCF`. The ratio (1 + W) / (1 + xi) is not computed separately.
+| Entry | Pair counting | AP conversion | Random catalog |
+|---|---|---|---|
+| `bin/cal_MCF_box_analytic` | serial Corrfunc | no | none |
+| `bin/cal_MCF_box_analytic_mpi` | MPI block tasks | no | none |
+| `bin/cal_MCF_box_ap_analytic` | serial Corrfunc | yes | none |
+| `bin/cal_MCF_box_ap_analytic_mpi` | MPI block tasks | yes | none |
+
+All four entries share `LSS_python.tpcf_analytic_cli`. Like `cal_MCF_box`,
+plain entries return the unweighted correlation xi by default and the
+mark-weighted correlation W with `--with_weight`. The selected correlation is
+stored in `tpCF`. The ratio (1 + W) / (1 + xi) is not computed separately.
 
 ## Analytic RR
 
@@ -81,6 +88,89 @@ Running without arguments prints help and exits successfully. Cache conflicts
 report the path, field, cached value, requested value and the `-force` hint, and
 exit with status 1.
 
+## MPI usage
+
+`bin/cal_MCF_box_analytic_mpi` distributes DD counting over MPI ranks with
+`LSS_python.tpcf.run_tpCF_mpi`; RR stays analytic, so only DD tasks are
+scheduled. Every rank must use the same arguments; `nthreads` is the OpenMP
+thread count per rank. Rank zero reads the catalog, plans DD cache reuse, and
+writes the result, matching the existing MPI CLI error/skip propagation.
+
+```sh
+mpiexec -n 4 python bin/cal_MCF_box_analytic_mpi data.npy 2 \
+  --boxsize 900 --ngrids 3 \
+  -smin 0 -smax 150 -sbin 150 -mubin 120 \
+  --tpcf_filename results/tpCF_analytic_mpi.pkl --dd_filename results/DD.pkl
+```
+
+There is no `--periodic` flag: periodic boundaries are always on.
+
+- `--ngrids` is required and accepts one value or three axis divisions. It must
+  have at least three blocks along each axis, `smax <= min(boxsize / ngrids)`,
+  and, as everywhere in this estimator, `smax < min(boxsize) / 2`.
+- Block tasks count each unordered block pair once with the existing periodic
+  neighbor stencil (including empty-block skipping). The summed `DDnpairs`
+  histogram is exactly equal to serial counting; weighted sums (`DDwpairs`)
+  agree only up to floating-point reduction order, the same as the existing
+  Landy-Szalay MPI path.
+- All other options follow the serial entry. `--dd_filename` caches and reuses
+  DD across serial and MPI entries. Plain and AP caches are not interchangeable:
+  beside boxsize, binning, periodic geometry and weight context, the AP geometry
+  (`ap`) is part of the reuse check, so a DD cached for one cosmology cannot be
+  silently reused by another entry or another AP conversion. MPI rank count,
+  thread count and legal `ngrids` are not reuse obstacles.
+
+## AP usage
+
+`bin/cal_MCF_box_ap_analytic` applies Alcock-Paczyński conversion to the data
+catalog and measures against the analytic RR of the transformed box. The
+conversion is a per-axis linear scaling, which maps a uniform distribution to a
+uniform distribution; analytic RR therefore uses the transformed three-axis
+boxsize and the recomputed weights' normalization, replacing the random catalog
+that the Landy-Szalay AP path converts alongside the data.
+
+```sh
+python bin/cal_MCF_box_ap_analytic data.npy 4 \
+  --fiducial_values 0.3 -1.0 --modify_values 0.35 -1.0 --redshift 0.5 \
+  --boxsize 900 \
+  -smin 0 -smax 150 -sbin 150 -mubin 120 \
+  --tpcf_filename results/tpCF_analytic_ap.pkl
+```
+
+Weighted AP measurement recomputes marks on the transformed periodic box
+(same semantics as `cal_MCF_box_ap`):
+
+```sh
+python bin/cal_MCF_box_ap_analytic data.npy 4 \
+  --fiducial_values 0.3 -1.0 --modify_values 0.35 -1.0 --redshift 0.5 \
+  --boxsize 900 --with_weight --rho-fix-n 30 --weight-power 1 \
+  --tpcf_filename results/tpCF_analytic_ap_w.pkl --dd_filename results/DD_ap.pkl
+```
+
+- `--fiducial_values` and `--modify_values` each take 2 or 3 values and must
+  have equal length; `--redshift` and the scalar original `--boxsize` are
+  required.
+- `--with_weight` requires one of `--rho-fix-n K`, `--rho-fix-gn K` or
+  `--rho-fix-r R` plus `--weight-power P`; `--no-divide-by-rho` applies only to
+  `--rho-fix-gn`. There is no weight-token group in AP entries, matching
+  `cal_MCF_box_ap`.
+- AP entries have no `--periodic` flag: periodic boundaries are mandatory and
+  `smax < min(transformed boxsize) / 2` is checked against the transformed box.
+- AP metadata (`fiducial_values`, `modify_values`, `redshift`,
+  `boxsize_original`, `boxsize_transformed`) is recorded in both DD cache and
+  final measurement metadata.
+
+`bin/cal_MCF_box_ap_analytic_mpi` combines both features. `--ngrids` obeys the
+same minimum-three-blocks rule, with `smax <= min(transformed boxsize / ngrids)`
+checked against the AP-transformed geometry:
+
+```sh
+mpiexec -n 4 python bin/cal_MCF_box_ap_analytic_mpi data.npy 2 \
+  --fiducial_values 0.3 -1.0 --modify_values 0.35 -1.0 --redshift 0.5 \
+  --boxsize 900 --ngrids 3 \
+  --tpcf_filename results/tpCF_analytic_ap_mpi.pkl --dd_filename results/DD_ap.pkl
+```
+
 ## Result dictionary and measurement metadata
 
 The output is a joblib-saved dictionary with the `cal_tpCF_from_pairs` layout
@@ -99,9 +189,10 @@ minus the DR keys:
     "sum_wr": None, "sum_wr2": None,      # no random catalog exists
     "norm_d1d2": float,                   # shared by DD and analytic RR
     "tpCF": (sbin, mubin) float64,        # xi
-    "weight_*": ...,                      # attach_weight_metadata keys
+    "weight_*": ...,                      # plain entries only
     "measurement_metadata": {..., "estimator": "dd_rr_analytic",
-                             "periodic": True, "boxsize": ...},
+                             "periodic": True, "boxsize": ...,
+                             "ap": ...},  # AP entries carry AP geometry
 }
 ```
 
@@ -118,8 +209,10 @@ DD pair caches use the existing structured-array contract
 ## `xismu_analytic` result object
 
 `LSS_python.xismu.xismu_analytic` is an independent result object for these
-files. It does not inherit from or alter `xismu` and does not implement AP
-conversion or CUTE input.
+files (serial, MPI, and AP entries alike). It does not inherit from or alter
+`xismu`, does not implement AP conversion transforms or CUTE input, and reads
+AP measurement metadata as informational only (leaving `boxsize` as the
+transformed three-axis box).
 
 ```python
 from LSS_python.xismu import xismu_analytic
@@ -161,7 +254,10 @@ to `True`.
 
 ## Limits
 
-- MPI counting is not implemented for this estimator.
+- Non-periodic pair counting is unavailable: periodic boundaries and
+  `smax < min(boxsize) / 2` are mandatory.
 - `smax >= min(boxsize) / 2` is rejected; wrap-corrected analytic RR is out of
   scope.
+- `xismu_analytic` has no AP conversion pipeline (`convert_tpcf` integration);
+  AP measurement results are standalone measurements.
 - Existing `xismu.load` does not read these files because DR keys are absent.

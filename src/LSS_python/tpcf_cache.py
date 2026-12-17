@@ -488,12 +488,18 @@ def build_analytic_expected_metadata(args, sedges):
 
 
 def plan_pair_cache(pair_paths, expected_metadata, *, force, force_rr,
-                    save_dd_dr, only_run_rr=False, verbose=False):
+                    save_dd_dr, only_run_rr=False, verbose=False,
+                    pair_types=PAIR_TYPES):
     """Build root cache reuse/computation plans without reading catalogs.
 
     Existing final tpCF files are skipped by the caller using path existence and
     force flags. Pair caches are loaded only when they are actually reused.
+    ``pair_types`` selects the subset of DD/DR/RR considered, allowing DD-only
+    analytic measurements to reuse the same planning logic.
     """
+    pair_types = tuple(pair_types)
+    if not pair_types or any(name not in PAIR_TYPES for name in pair_types):
+        raise ValueError("pair_types must be a non-empty subset of DD, DR, RR")
     state = {"counts": {}, "parts": [], "outputs": {}}
     if only_run_rr:
         rr_path = None if pair_paths.get("RR") is None else Path(pair_paths["RR"])
@@ -513,7 +519,7 @@ def plan_pair_cache(pair_paths, expected_metadata, *, force, force_rr,
             print(f"       RR: {reason} -> {rr_path}", flush=True)
         return state
 
-    for name in PAIR_TYPES:
+    for name in pair_types:
         path_value = pair_paths.get(name)
         path = None if path_value is None else Path(path_value)
         force_part = force_rr if name == "RR" else force

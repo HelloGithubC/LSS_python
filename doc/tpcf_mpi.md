@@ -5,7 +5,9 @@ DD/DR/RR counting with optional periodic boundaries. It uses the cores and block
 tools in `LSS_python.pair_counting` and the shared
 `LSS_python.corrfunc.call_DDsmu` wrapper. The command-line box workflow is
 available separately as `bin/cal_MCF_box_mpi` (and `bin/cal_MCF_box` for serial
-measurements).
+measurements). The random-free analytic-RR family uses the same MPI counting
+machinery with DD-only tasks: see `bin/cal_MCF_box_analytic_mpi` and
+`bin/cal_MCF_box_ap_analytic_mpi` in `doc/tpcf_box_analytic.md`.
 
 ## Install and call collectively
 

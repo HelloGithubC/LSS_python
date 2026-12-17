@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""MPI AP-transformed periodic-box analytic-RR two-point correlation entry point.
+
+All ranks call the shared collective workflow; rank zero reads and AP-converts
+the catalog, plans DD cache reuse, and writes the result. nthreads is the
+OpenMP thread count per rank.
+"""
+
+import sys
+
+from LSS_python.tpcf_analytic_cli import (
+    parse_args, prepare_run_ap, print_configuration,
+)
+from LSS_python.tpcf_mpi_cli import run_measurement
+
+
+def main(argv=None):
+    args = parse_args(argv, prog="cal_MCF_box_ap_analytic_mpi", mpi=True, ap=True)
+    if args is None:
+        return 0
+    return run_measurement(args, prepare_run_ap, print_configuration,
+                           analytic=True, ap=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

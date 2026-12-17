@@ -92,7 +92,10 @@ def prepare_cache(args, expected_metadata=None):
     return state
 
 
-def run_measurement(args, prepare_run, print_configuration, *, mock=False, ap=False):
+def run_measurement(args, prepare_run, print_configuration, *, mock=False, ap=False,
+                    analytic=False):
+    if mock and analytic:
+        raise ValueError("mock and analytic measurements are mutually exclusive")
     try:
         from mpi4py import MPI
     except ImportError:
@@ -155,7 +158,29 @@ def run_measurement(args, prepare_run, print_configuration, *, mock=False, ap=Fa
     error = None
     if rank == 0:
         try:
-            if not args.only_run_rr:
+            if analytic:
+                from LSS_python.tpcf import cal_tpCF_analytic_from_DD
+
+                started = perf_counter()
+                print("[4/4] Computing tpCF from DD and analytic RR...", flush=True)
+                effective_box = state["boxsize"] if ap else args.boxsize
+                result = cal_tpCF_analytic_from_DD(
+                    state["counts"]["DD"], state["data"], args.sbin, args.mubin,
+                    effective_box, args.with_weight,
+                    dd_weighted=args.with_weight if "DD" in control["parts"] else None,
+                )
+                if args.verbose:
+                    print(f"       tpCF calculation finished in {perf_counter() - started:.2f}s", flush=True)
+                filename = Path(args.tpcf_filename)
+                print(f"       Saving tpCF result to {filename} ...", flush=True)
+                started = perf_counter()
+                if not ap:
+                    attach_weight_metadata(result, args)
+                save_tpcf_result(filename, result, state.get("tpcf_metadata"))
+                print(f"Saved tpCF result to {filename}", flush=True)
+                if args.verbose:
+                    print(f"       Save finished in {perf_counter() - started:.2f}s", flush=True)
+            elif not args.only_run_rr:
                 from LSS_python.tpcf import cal_tpCF_from_pairs
 
                 started = perf_counter()

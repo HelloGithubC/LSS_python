@@ -151,8 +151,8 @@ main 流程：`sedges = np.linspace(...)` → 已有 tpcf 且非 -force 则跳�
 
 ## 6. 明确不做
 
-- MPI 版本（后续可仿 `cal_MCF_box_mpi` 的分块通路扩展，但解析路径下 RR 无计数成本，收益主要在 DD）。
-- AP 变换兼容、`convert_tpcf` / AP 管线接入、CUTE 格式。
+- 解析版的 MPI 计算与 AP 测量已在本计划之后转为正式范围，见 `TEMP_PLAN_TPCF_ANALYTIC_MPI_AP.md`（三新入口 + 共享模块）；本计划原“不做”项中这两条不再有效。
+- 仍不做：`convert_tpcf` / AP 换算管线消费解析结果、CUTE 格式。
 - 现有 `xismu` 类除审查确认同步的 `self.with_weight` 属性与 `save()` 缺省继承行为外，其余行为改动与 `_read_from_BINARY` 读取规则放开。
 - `smax ≥ min(L)/2` 的 wrap 修正（Ewald 类解析 RR）。
 - 非周期模式与随机 catalog 估计量（已有 `cal_MCF_box` 覆盖）。
