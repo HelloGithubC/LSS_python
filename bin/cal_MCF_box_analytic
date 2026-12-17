@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""
+Two-point correlation function (2pCF) calculator for periodic simulation boxes
+using an analytic random-random expectation.
+
+The script computes xi(s, mu) = DD / RR_analytic - 1. DD pairs are counted with
+Corrfunc using periodic boundaries, and RR is the exact uniform expectation for
+periodic catalogs. No random catalog is read, and DR is not involved.
+
+Periodic pair counting and smax < min(boxsize) / 2 are required by construction:
+there is no non-periodic mode and no --periodic flag. DD cache reuse is
+explicit via --dd_filename; analytic RR is never cached. Output and cache paths
+are explicit; no default cache files are read or written.
+"""
+
+import argparse
+from pathlib import Path
+import sys
+
+import joblib
+import numpy as np
+
+from LSS_python.measurement_weights import attach_weight_metadata, prepare_box_catalog
+from LSS_python.tpcf import cal_tpCF_analytic_from_DD, run_tpCF
+from LSS_python.tpcf_cache import (
+    CacheMismatchError, build_analytic_expected_metadata, check_pair_cache,
+    save_tpcf_result,
+)
+from LSS_python.weight_token import (
+    add_measurement_weight_arguments, resolve_measurement_weights,
+)
+
+
+def read_data(filename, weight_set_one=False, with_weight=False, *,
+              method="n30", power=1.0, require_weight=False,
+              divide_by_rho=True):
+    """Load raw Cartesian marks and apply the data power once."""
+    return prepare_box_catalog(
+        np.load(filename, allow_pickle=False), with_weight=with_weight,
+        weight_set_one=weight_set_one, method=method, power=power,
+        is_data=True, require_weight=require_weight,
+        divide_by_rho=divide_by_rho,
+    )
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="cal_MCF_box_analytic",
+        usage="%(prog)s data_filename nthreads --boxsize L [Ly Lz] --tpcf_filename FILE [options]",
+        description=(
+            "Compute the periodic-box two-point correlation function with optional mark weights "
+            "xi(s, mu) = DD / RR_analytic - 1 without a random catalog"
+        ),
+    )
+    parser.add_argument(
+        "data_filename",
+        help="Data .npy: xyz, optionally one scalar mark or gn rho plus three gradient components",
+        type=str,
+    )
+    parser.add_argument(
+        "nthreads",
+        help="Number of threads for parallel computation",
+        type=int,
+    )
+    parser.add_argument("-smin", type=float, default=0.0,
+                        help="Minimum separation (default: 0.0)")
+    parser.add_argument("-smax", type=float, default=150.0,
+                        help="Maximum separation (default: 150.0)")
+    parser.add_argument("-sbin", type=int, default=150,
+                        help="Number of separation bins (default: 150)")
+    parser.add_argument("-mubin", type=int, default=120,
+                        help="Number of mu (cosine of angle to LOS) bins (default: 120)")
+    parser.add_argument("--with_weight", "-ww", action="store_true",
+                        help="Use data marks (gn norm/rho by default)")
+    parser.add_argument("--set_weight_to_one", "-weightone", action="store_true",
+                        help="Force weights to 1.0 (valid only with --with_weight)")
+    add_measurement_weight_arguments(parser)
+    parser.add_argument("--boxsize", "-boxsize", nargs="+", type=float, required=True,
+                        help="Required box length(s): one value or three axis lengths; "
+                             "periodic counting requires smax < half the shortest side")
+    parser.add_argument("--xyz_refine_factors", "-refine", nargs=3, type=int,
+                        default=[2, 2, 1],
+                        help="Refinement factors for x, y, z in pair counting (default: [2, 2, 1])")
+    parser.add_argument("--tpcf_filename", "-tpcf", type=Path, required=True,
+                        help="Output filename for the tpCF result")
+    parser.add_argument("--dd_filename", "-dd", type=Path, default=None,
+                        help="Optional DD pair-count cache: reused if valid, saved when recomputed")
+    parser.add_argument("-force", "-f", action="store_true",
+                        help="Force re-computation of tpCF and DD even if outputs exist")
+    parser.add_argument("--verbose", "-v", action="store_true",
+                        help="Enable verbose output during computation")
+    return parser
+
+
+def parse_arguments(argv=None):
+    parser = build_parser()
+    arguments = sys.argv[1:] if argv is None else argv
+    if not arguments:
+        parser.print_help()
+        return None
+    args = parser.parse_args(arguments)
+    if args.nthreads <= 0:
+        parser.error("nthreads must be a positive integer")
+    if args.sbin <= 0 or args.mubin <= 0:
+        parser.error("--sbin and --mubin must be positive integers")
+    if not np.isfinite(args.smin) or not np.isfinite(args.smax) or not 0 <= args.smin < args.smax:
+        parser.error("separations must be finite and satisfy 0 <= smin < smax")
+    if len(args.xyz_refine_factors) != 3 or any(value <= 0 for value in args.xyz_refine_factors):
+        parser.error("--xyz_refine_factors requires three positive integers")
+    if len(args.boxsize) not in (1, 3):
+        parser.error("--boxsize requires one or three values")
+    box = np.asarray(args.boxsize, dtype=np.float64)
+    if len(box) == 1:
+        box = np.repeat(box, 3)
+    if np.any(~np.isfinite(box)) or np.any(box <= 0):
+        parser.error("--boxsize must contain finite positive lengths")
+    args.boxsize = box
+    if args.smax >= 0.5 * np.min(args.boxsize):
+        parser.error("periodic smax must be strictly smaller than half the shortest box side")
+    resolve_measurement_weights(args, parser)
+    return args
+
+
+def main(argv=None):
+    args = parse_arguments(argv)
+    if args is None:
+        return 0
+    sedges = np.linspace(args.smin, args.smax, args.sbin + 1)
+    if args.verbose:
+        box_text = np.asarray(args.boxsize).tolist()
+        print(f"Configuration: periodic pairs=True, analytic RR=True, "
+              f"effective box={box_text}", flush=True)
+    try:
+        if args.tpcf_filename.exists() and not args.force:
+            print(f"tpCF result {args.tpcf_filename} exists, skipping", flush=True)
+            return 0
+        expected_dd, expected_tpcf, context = build_analytic_expected_metadata(args, sedges)
+        data_catalog = read_data(
+            args.data_filename, weight_set_one=args.set_weight_to_one,
+            with_weight=args.with_weight, method=args.weight_method,
+            power=args.weight_pow, require_weight=args.weight_method_explicit,
+            divide_by_rho=args.divide_by_rho,
+        )
+        if args.with_weight:
+            print(f"Weight token: {args.weight_token}; raw data mark is powered once")
+        dd_reused = args.dd_filename is not None and args.dd_filename.exists() and not args.force
+        if dd_reused:
+            print(f"Loading existing DD from {args.dd_filename}", flush=True)
+            dd_result = joblib.load(args.dd_filename)
+            check_pair_cache(
+                dd_result, expected_dd, filename=args.dd_filename,
+                force_hint="-force",
+            )
+        else:
+            if args.verbose:
+                reason = "forced recomputation" if args.force else "cache missing or disabled"
+                print(f"       DD: {reason}; "
+                      f"save={args.dd_filename or 'disabled'}", flush=True)
+            print(f"Computing DD pair counts using {args.nthreads} threads", flush=True)
+            outputs = {} if args.dd_filename is None else {"DD": args.dd_filename}
+            result_dict = run_tpCF(
+                data_catalog, None, sedges, args.mubin, args.with_weight,
+                ["DD"], args.xyz_refine_factors, outputs,
+                args.nthreads, verbose=args.verbose,
+                periodic=True, boxsize=args.boxsize, pair_metadata=context,
+            )
+            dd_result = result_dict["DD"]
+
+        print("Computing tpCF from DD and analytic RR...")
+        tpCF_result = cal_tpCF_analytic_from_DD(
+            dd_result, data_catalog, args.sbin, args.mubin, args.boxsize,
+            args.with_weight,
+            dd_weighted=args.with_weight if not dd_reused else None,
+        )
+        print(f"Saving tpCF result to {args.tpcf_filename}")
+        attach_weight_metadata(tpCF_result, args)
+        save_tpcf_result(args.tpcf_filename, tpCF_result, expected_tpcf)
+        print("Done!")
+        return 0
+    except CacheMismatchError as exc:
+        print(f"Error: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

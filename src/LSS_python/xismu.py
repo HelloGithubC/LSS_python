@@ -11,6 +11,7 @@ import stat
 import tempfile
 import warnings
 from contextvars import ContextVar
+import copy
 
 import joblib
 import numpy as np
@@ -18,8 +19,8 @@ import numpy as np
 from .base import traz
 
 __all__ = [
-    "xismu", "meannorm", "packarray1d", "packarray2d", "cal_convert_factor",
-    "average_xismus_dict_list", "get_diff_array",
+    "xismu", "xismu_analytic", "meannorm", "packarray1d", "packarray2d",
+    "cal_convert_factor", "average_xismus_dict_list", "get_diff_array",
     "get_diff_array_2d", "create_xismu_from_pairs", "migrate_xismu_file",
     "XismuCovarianceIO",
 ]
@@ -150,6 +151,7 @@ class xismu(object):
         self.xis = None
         self.s_array = None
         self.mu_array = None
+        self.with_weight = None
 
         self.filename = None
         self.data_type = None
@@ -199,9 +201,11 @@ class xismu(object):
             raise ValueError("S and Mu must be included in the data when using load")
         return self
 
-    def save(self, filename, with_weight=True):
+    def save(self, filename, with_weight=None):
+        if with_weight is None:
+            with_weight = True if self.with_weight is None else bool(self.with_weight)
         result_dict = {}
-        result_dict["with_weight"] = with_weight
+        result_dict["with_weight"] = bool(with_weight)
         self._check_data_not_None(types=["pairs", ])
         if self.DD is None or self.DR is None or self.RR is None:
             raise ValueError("DD, DR, RR must be set")
@@ -256,6 +260,7 @@ class xismu(object):
     def _read_from_BINARY(self, filename, deal_with_0s0mu=True):
         source = joblib.load(filename)
         with_weight = source.get("with_weight", False)
+        self.with_weight = bool(with_weight)
         if with_weight:
             self.DD = source["DDwpairs"]
             self.DR = source["DRwpairs"]
@@ -655,6 +660,320 @@ class xismu(object):
         geometry = ap_geometry(redshift, omstd, wstd, omwrong, wwrong, wastd, wawrong)
         return convert_xismu(self, geometry, sbin2, mubin2, smin_mapping, smax_mapping,
                              assistant_xismu, c_api, convert_algorithm)
+
+class xismu_analytic(object):
+    """Periodic-box xi(s, mu) built from DD pairs and an analytic RR tensor.
+
+    This object is independent of :class:`xismu`: it stores DD and the exact
+    uniform-random expectation only, without DR or random catalogs. Saved files
+    follow the result-dictionary contract of
+    ``LSS_python.tpcf.cal_tpCF_analytic_from_DD``; measurement metadata with
+    another estimator or non-periodic geometry is rejected on load, and files
+    without metadata that contain DR or random-normalization fields are
+    rejected as Landy-Szalay results.
+    """
+
+    ANALYTIC_ESTIMATOR = "dd_rr_analytic"
+    _WEIGHT_METADATA_KEYS = (
+        "weight_method", "weight_power", "weight_token",
+        "weight_set_one", "gradient_divide_by_rho",
+    )
+
+    def __init__(
+        self,
+        smax=150, sbin=150, mubin=120,
+        DDnorm=None, RRnorm=None,
+        S=None, Mu=None,
+        DD=None, RR=None,
+        set_data=True,
+        sum_wd=None, sum_wd2=None,
+    ):
+        self.smax, self.sbin, self.mubin = smax, sbin, mubin
+        self.sum_wd, self.sum_wd2 = sum_wd, sum_wd2
+
+        if set_data:
+            self.DDnorm, self.RRnorm = DDnorm, RRnorm
+            self.S = S
+            self.Mu = Mu
+            self.DD = DD.reshape((self.sbin, self.mubin)) if DD is not None else None
+            self.RR = RR.reshape((self.sbin, self.mubin)) if RR is not None else None
+            self.DD = self.DD / self.DDnorm if self.DD is not None else None
+            self.RR = self.RR / self.RRnorm if self.RR is not None else None
+        self.xis = None
+        self.s_array = None
+        self.mu_array = None
+        self.sedges = None
+        self.muedges = None
+        self.measurement_metadata = None
+        self.weight_metadata = {}
+        self.with_weight = None
+
+        self.filename = None
+        self.data_type = None
+
+    def _check_data_not_None(self, types=["s_mu_array", "pairs"]):
+        if "s_mu_array" in types:
+            if self.s_array is None and self.S is None:
+                raise ValueError("s_array or S must be set")
+            if self.mu_array is None and self.Mu is None:
+                raise ValueError("mu_array or Mu must be set")
+        if "pairs" in types:
+            if self.DD is None or self.RR is None:
+                raise ValueError("DD, RR must be set")
+            if self.DDnorm is None or self.RRnorm is None:
+                raise ValueError("DDnorm, RRnorm must be set")
+
+    @classmethod
+    def load(cls, filename, smax=150, sbin=150, mubin=120, deal_with_0s0mu=True):
+        """Load an analytic-RR result dictionary into a new object.
+
+        ``sbin``, ``mubin`` and ``smax`` are restored from the file; the
+        constructor defaults are only placeholders for the read stage.
+        """
+        self = cls(smax, sbin, mubin, set_data=False)
+        self.filename = filename
+        self.data_type = "ANALYTIC"
+        self._read_from_BINARY(filename, deal_with_0s0mu)
+        if self.DD is None or self.RR is None:
+            raise ValueError("DD, RR must be set in the file")
+        if self.DDnorm is None or self.RRnorm is None:
+            raise ValueError("DDnorm, RRnorm must be set in the file")
+        self.DD = self.DD / self.DDnorm
+        self.RR = self.RR / self.RRnorm
+        if self.S is None or self.Mu is None:
+            raise ValueError("S and Mu must be included in the data when using load")
+        return self
+
+    def save(self, filename, with_weight=None):
+        """Save the analytic result, inheriting the loaded weight mode by default."""
+        if with_weight is None:
+            with_weight = True if self.with_weight is None else bool(self.with_weight)
+        result_dict = {"with_weight": bool(with_weight)}
+        self._check_data_not_None(types=["s_mu_array", "pairs"])
+        if self.DDnorm is None or self.RRnorm is None:
+            raise ValueError("DDnorm, RRnorm must be set")
+        if float(self.DDnorm) != float(self.RRnorm):
+            raise ValueError("analytic results require equal DDnorm and RRnorm")
+        if with_weight:
+            result_dict["DDwpairs"] = self.DD * self.DDnorm
+            result_dict["RRwpairs"] = self.RR * self.RRnorm
+        else:
+            dd_pairs = self.DD * self.DDnorm
+            rounded = np.rint(dd_pairs)
+            if (np.all(np.isfinite(dd_pairs)) and np.all(dd_pairs >= 0)
+                    and np.all(dd_pairs <= np.iinfo(np.uint64).max)
+                    and np.allclose(dd_pairs, rounded, rtol=1e-12, atol=0.0)):
+                dd_pairs = rounded.astype(np.uint64)
+            result_dict["DDnpairs"] = dd_pairs
+            result_dict["RRnpairs"] = self.RR * self.RRnorm
+        result_dict["norm_d1d2"] = self.DDnorm
+        result_dict["sum_wd"] = self.sum_wd
+        result_dict["sum_wd2"] = self.sum_wd2
+        result_dict["sum_wr"] = None
+        result_dict["sum_wr2"] = None
+        if self.sedges is not None and self.muedges is not None:
+            result_dict["sedges"] = np.asarray(self.sedges)
+            result_dict["muedges"] = np.asarray(self.muedges)
+        else:
+            result_dict["s_array"] = (
+                self.s_array if self.s_array is not None else self.S[:, 0]
+            )
+            result_dict["mu_array"] = (
+                self.mu_array if self.mu_array is not None else self.Mu[0]
+            )
+        result_dict["tpCF"] = self.get_xis()
+        result_dict.update(copy.deepcopy(self.weight_metadata))
+        if self.measurement_metadata is not None:
+            result_dict["measurement_metadata"] = copy.deepcopy(
+                self.measurement_metadata
+            )
+        joblib.dump(result_dict, filename)
+
+    def _read_from_BINARY(self, filename, deal_with_0s0mu=True):
+        source = joblib.load(filename)
+        metadata = source.get("measurement_metadata")
+        if metadata is not None:
+            if (not isinstance(metadata, dict)
+                    or metadata.get("estimator") != self.ANALYTIC_ESTIMATOR):
+                raise ValueError(
+                    "measurement_metadata.estimator is not "
+                    f"{self.ANALYTIC_ESTIMATOR!r}"
+                )
+            if metadata.get("periodic") is not True:
+                raise ValueError("xismu_analytic requires periodic pair counting")
+        else:
+            # Legacy Landy-Szalay results carry DR and independent random
+            # normalizations; never reinterpret them with the analytic norm.
+            forbidden = ("DRnpairs", "DRwpairs", "norm_d1r2", "norm_r1r2", "DR")
+            present = [name for name in forbidden if name in source]
+            if present:
+                raise ValueError(
+                    "result file has no measurement_metadata and resembles a "
+                    f"Landy-Szalay result (contains {', '.join(present)})"
+                )
+        with_weight = bool(source.get("with_weight", False))
+        self.with_weight = with_weight
+        dd_key = "DDwpairs" if with_weight else "DDnpairs"
+        rr_key = "RRwpairs" if with_weight else "RRnpairs"
+        if dd_key not in source or rr_key not in source:
+            raise ValueError(
+                f"result file lacks {dd_key}/{rr_key} fields required by xismu_analytic"
+            )
+        self.DD = source[dd_key]
+        self.RR = source[rr_key]
+        self.DDnorm = source["norm_d1d2"]
+        self.RRnorm = source["norm_d1d2"]
+        self.sum_wd = source.get("sum_wd")
+        self.sum_wd2 = source.get("sum_wd2")
+        self.xis = source.get("tpCF", None)
+        for name in self._WEIGHT_METADATA_KEYS:
+            if name in source:
+                self.weight_metadata[name] = copy.deepcopy(source[name])
+        if metadata is not None:
+            self.measurement_metadata = copy.deepcopy(metadata)
+        if "sedges" in source and "muedges" in source:
+            self.sedges = np.asarray(source["sedges"], dtype=float).copy()
+            self.muedges = np.asarray(source["muedges"], dtype=float).copy()
+            s_array = source.get("s_array", None)
+            mu_array = source.get("mu_array", None)
+            if s_array is None:
+                s_array = (self.sedges[1:] + self.sedges[:-1]) / 2.0
+            if mu_array is None:
+                mu_array = (self.muedges[1:] + self.muedges[:-1]) / 2.0
+        else:
+            s_array = source.get("s_array", None)
+            mu_array = source.get("mu_array", None)
+            if s_array is None or mu_array is None:
+                raise ValueError(
+                    "result must contain sedges/muedges or s_array/mu_array"
+                )
+        self.S, self.Mu = np.meshgrid(s_array, mu_array, indexing="ij")
+        self.s_array = np.asarray(self.S[:, 0])
+        self.mu_array = np.asarray(self.Mu[0])
+        self.sbin = int(self.DD.shape[0])
+        self.mubin = int(self.DD.shape[1])
+        self.smax = (
+            float(self.sedges[-1]) if self.sedges is not None
+            else float(np.max(s_array))
+        )
+        if deal_with_0s0mu:
+            # Analytic RR bins have positive volume, so valid files never
+            # contain zero-RR bins; only sanitize degenerate hand-edited data.
+            zero_rr = self.RR == 0
+            if np.any(zero_rr):
+                self.DD[zero_rr] = 0.0
+                if self.xis is not None:
+                    self.xis[zero_rr] = 0.0
+
+    def get_xis(self):
+        if self.DD is None or self.RR is None:
+            raise ValueError("DD and RR must be set before getting xis")
+        if self.xis is None:
+            xis = np.zeros(self.DD.shape, dtype=np.float64)
+            np.divide(self.DD - self.RR, self.RR, out=xis, where=self.RR != 0)
+            self.xis = xis
+        return self.xis
+
+    def integrate_tpcf(self, smin=6.0, smax=40.0, mumin=0.0, mumax=0.97,
+                       s_xis=False, intximu=False, with_s2=False, mupack=1,
+                       is_norm=False, quick_return=True, remove_last_one=True,
+                       *, norm_method=None, eta=0.2) -> dict | tuple:
+        """Integrate the analytic-RR correlation function in s and/or mu.
+
+        Parameters and return layout match :meth:`xismu.integrate_tpcf`
+        without DR terms. The (DD - RR) / RR ratio replaces the
+        Landy-Szalay combination. An empty selection (no bin centers in the
+        requested s or mu range) raises ValueError.
+        """
+        if not s_xis and not intximu:
+            raise ValueError("s_xis or intximu must be True")
+        if intximu and is_norm:
+            _validate_profile_normalization(norm_method, eta)
+
+        if hasattr(self, "s_array"):
+            s_array = self.s_array
+            if s_array is None:
+                if self.S is None:
+                    raise ValueError("S must be set before getting s_array")
+                s_array = np.mean(self.S, axis=1)
+        else:
+            if self.S is None:
+                raise ValueError("S must be set before getting s_array")
+            s_array = np.mean(self.S, axis=1)
+
+        if hasattr(self, "mu_array"):
+            mu_array = self.mu_array
+            if mu_array is None:
+                if self.Mu is None:
+                    raise ValueError("Mu must be set before getting mu_array")
+                mu_array = np.mean(self.Mu, axis=0)
+        else:
+            if self.Mu is None:
+                raise ValueError("Mu must be set before getting mu_array")
+            mu_array = np.mean(self.Mu, axis=0)
+
+        if s_array is None or mu_array is None:
+            raise ValueError("s_array and mu_array must be set before getting xis")
+
+        smin_index = int(np.searchsorted(s_array, smin, side="left"))
+        smax_index = int(np.searchsorted(s_array, smax, side="left"))
+        if smin_index >= smax_index:
+            raise ValueError(
+                f"no s bin centers in requested range [{smin}, {smax})"
+            )
+        mumin_index = int(np.searchsorted(mu_array, mumin, side="left"))
+        mumax_index = int(np.searchsorted(mu_array, mumax, side="left"))
+        if mumin_index >= mumax_index:
+            raise ValueError(
+                f"no mu bin centers in requested range [{mumin}, {mumax})"
+            )
+
+        if self.DD is None or self.RR is None:
+            raise ValueError("DD and RR must be set before getting xis")
+
+        DD_need = self.DD[smin_index: smax_index, mumin_index: mumax_index]
+        RR_need = self.RR[smin_index: smax_index, mumin_index: mumax_index]
+
+        result_dict = {}
+        if s_xis:
+            s = s_array[smin_index: smax_index]
+            dd_sum = np.sum(DD_need, axis=1)
+            rr_sum = np.sum(RR_need, axis=1)
+            xis_s = np.zeros_like(rr_sum, dtype=np.float64)
+            np.divide(dd_sum - rr_sum, rr_sum, out=xis_s, where=rr_sum != 0)
+            if is_norm:
+                xis_s = meannorm(xis_s)
+            if mupack > 1:
+                s = packarray1d(s, mupack)
+                xis_s = packarray1d(xis_s, mupack)
+            result_dict["s"] = s
+            result_dict["xis_s"] = xis_s * s**2
+            if not intximu and quick_return:
+                return s, xis_s * s**2
+
+        if intximu:
+            mu = mu_array[mumin_index: mumax_index]
+            s = s_array[smin_index: smax_index]
+            if mupack > 1:
+                DD_need = packarray2d(DD_need, mupack, axis=1)
+                RR_need = packarray2d(RR_need, mupack, axis=1)
+                mu = packarray1d(mu, mupack)
+            Xis_need = np.zeros_like(RR_need, dtype=np.float64)
+            np.divide(DD_need - RR_need, RR_need, out=Xis_need, where=RR_need != 0)
+            if with_s2:
+                Xis_need = Xis_need * s[:, np.newaxis] ** 2
+            xis_mu = np.mean(Xis_need, axis=0)
+            if is_norm:
+                mu, xis_mu = _normalize_angular_profile(
+                    mu, xis_mu, norm_method=norm_method, eta=eta,
+                    remove_last_one=remove_last_one,
+                )
+            result_dict["mu"] = mu
+            result_dict["xis_mu"] = xis_mu
+            if not s_xis and quick_return:
+                return mu, xis_mu
+
+        return result_dict
 
 def average_xismus_dict_list(xismus_dict_list, debug=False):
     """Average pair counts in a list of xismu dictionaries.

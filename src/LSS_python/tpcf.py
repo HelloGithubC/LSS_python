@@ -25,8 +25,10 @@ from .xismu import (
 )
 
 __all__ = [
-    "run_tpCF", "run_tpCF_mock", "cal_tpCF_from_pairs", "compute_DD_JK",
-    "compute_DR_JK", "compute_RR_JK", "compute_subsample_pairs", "extract_npairs",
+    "run_tpCF", "run_tpCF_mock", "cal_tpCF_from_pairs",
+    "analytic_rr_box", "cal_tpCF_analytic_from_DD",
+    "compute_DD_JK", "compute_DR_JK", "compute_RR_JK",
+    "compute_subsample_pairs", "extract_npairs",
     "pair_counts_to_corrfunc",
     "xismu", "meannorm", "packarray1d", "packarray2d", "cal_convert_factor",
     "average_xismus_dict_list", "get_diff_array",
@@ -379,6 +381,155 @@ def cal_tpCF_from_pairs(
         "tpCF": (dd1d2 - dr1d2 - dd1r2 + dr1r2) / dr1r2_remove_0,
     })
 
+    return result_dict
+
+def analytic_rr_box(sedges, mubin, boxsize, norm):
+    """Return expected pair counts per (s, mu) bin for uniform periodic points.
+
+    With ``smax < min(boxsize) / 2`` the minimum-image separation vector of two
+    independent uniform points is uniform over the periodic box, so the expected
+    count in a bin equals ``norm`` times the shell-segment volume divided by the
+    box volume. Corrfunc autocorrelation histograms count ordered pairs (both
+    directions, each self-pair once), matching ``norm = N * (N - 1)`` for
+    unweighted counting or ``(sum w)**2 - sum(w**2)`` for pair-product weighted
+    counting. The standard ``xi(s, mu)`` convention applies: mu is the absolute
+    cosine between the separation and the LOS (z) axis, so both hemispheres
+    contribute.
+    """
+    box = normalize_boxsize(boxsize, required=True)
+    edges = np.asarray(sedges, dtype=np.float64)
+    if (edges.ndim != 1 or len(edges) < 2 or np.any(~np.isfinite(edges))
+            or edges[0] < 0.0 or np.any(np.diff(edges) <= 0)):
+        raise ValueError("sedges must be finite, non-negative and strictly increasing")
+    if (isinstance(mubin, (bool, np.bool_))
+            or not isinstance(mubin, (int, np.integer)) or mubin <= 0):
+        raise ValueError("mubin must be a positive integer")
+    if edges[-1] >= 0.5 * np.min(box):
+        raise ValueError("analytic periodic RR requires smax < min(boxsize) / 2")
+    norm = float(norm)
+    if not np.isfinite(norm) or norm <= 0.0:
+        raise ValueError("analytic periodic RR requires a finite positive norm")
+    mubin = int(mubin)
+    lower = edges[:-1]
+    upper = edges[1:]
+    # Factored difference of cubes avoids cancellation in thin bins.
+    shell_volume = (upper - lower) * (upper * upper + upper * lower + lower * lower)
+    delta_mu = np.full(mubin, 1.0 / mubin)
+    bin_volume = (4.0 * np.pi / 3.0) * shell_volume[:, np.newaxis] * delta_mu
+    return norm * bin_volume / np.prod(box)
+
+def cal_tpCF_analytic_from_DD(
+    DD_result, data, sbin, mubin, boxsize, with_weight=False, *, dd_weighted=None,
+):
+    """Build the periodic-box Peebles estimate using an analytic RR tensor.
+
+    ``DD_result`` is a raw periodic DD histogram. RR is replaced by its exact
+    uniform expectation from :func:`analytic_rr_box`; no random catalog, DR
+    histogram or Landy-Szalay terms are involved. The returned dictionary keeps
+    the layout of :func:`cal_tpCF_from_pairs` with DR keys omitted. The s = 0
+    self-pairs are removed from the first s bin when smin == 0; real pairs in
+    that bin and its positive analytic RR volume keep the normal ratio.
+    """
+    if (isinstance(sbin, (bool, np.bool_))
+            or not isinstance(sbin, (int, np.integer)) or sbin <= 0):
+        raise ValueError("sbin must be a positive integer")
+    if (isinstance(mubin, (bool, np.bool_))
+            or not isinstance(mubin, (int, np.integer)) or mubin <= 0):
+        raise ValueError("mubin must be a positive integer")
+    sbin, mubin = int(sbin), int(mubin)
+    box = normalize_boxsize(boxsize, required=True)
+    dataNum = len(data)
+    counts = DD_result["npairs"].reshape(sbin, mubin).copy()
+    if with_weight:
+        dataWeight = data[:, 3]
+        sum_wd = float(np.sum(dataWeight))
+        sum_wd2 = float(np.sum(dataWeight ** 2))
+    else:
+        sum_wd = float(dataNum)
+        sum_wd2 = float(dataNum)
+    norm_weighted = sum_wd * sum_wd - sum_wd2
+    norm_unweighted = float(dataNum) * (float(dataNum) - 1.0)
+    norm_d1d2 = norm_weighted if with_weight else norm_unweighted
+    if norm_d1d2 <= 0.0:
+        raise ValueError("analytic tpCF requires a positive pair normalization")
+
+    sedges = np.append(
+        DD_result["smin"].reshape(sbin, mubin)[:, 0],
+        DD_result["smax"].reshape(sbin, mubin)[-1, 0],
+    )
+    mumax_field = "mumax" if "mumax" in DD_result.dtype.names else "mu_max"
+    muedges = np.append([0.0], DD_result[mumax_field].reshape(sbin, mubin)[0])
+
+    RR_counts = analytic_rr_box(sedges, mubin, box, norm_unweighted).reshape(sbin, mubin)
+    result_dict = {
+        "with_weight": bool(with_weight),
+        "DDnpairs": counts,
+        "RRnpairs": RR_counts,
+    }
+
+    weighted = False
+    wpairs = None
+    if with_weight:
+        if dd_weighted is None:
+            metadata_weighted = pair_weight_mode(DD_result)
+            if metadata_weighted is not None:
+                weighted = metadata_weighted
+            else:
+                weighted = bool(np.any(DD_result["weightavg"] != 0))
+        else:
+            weighted = bool(dd_weighted)
+        if weighted:
+            # Corrfunc includes self-pairs in npairs but omits their weight
+            # from the weighted sum represented by npairs * weightavg.
+            wpairs = (DD_result["npairs"] * DD_result["weightavg"]).reshape(
+                sbin, mubin,
+            ).astype(np.float64, copy=False)
+        else:
+            wpairs = counts.astype(np.float64)
+            weights = data[:, 3]
+            if weights.size and not np.allclose([weights.min(), weights.max()], 1.0):
+                warnings.warn(
+                    "Using unweighted DD counts for a catalog with non-unit weights",
+                    RuntimeWarning, stacklevel=2,
+                )
+        result_dict["DDwpairs"] = wpairs
+        if weighted:
+            result_dict["RRwpairs"] = analytic_rr_box(
+                sedges, mubin, box, norm_weighted,
+            ).reshape(sbin, mubin)
+        else:
+            result_dict["RRwpairs"] = RR_counts.copy()
+
+    # Corrfunc counts self-pairs only when smin is exactly zero; a tiny
+    # positive smin already excludes them, so no tolerance is applied here.
+    has_zero_bin = DD_result["smin"][0] == 0.0
+    if has_zero_bin:
+        nonself_pairs = int(counts[0, 0]) - dataNum
+        if nonself_pairs < 0:
+            raise ValueError("DD zero bin has fewer raw pairs than catalog objects")
+        counts[0, 0] = nonself_pairs
+        if with_weight and not weighted:
+            wpairs[0, 0] = nonself_pairs
+
+    if with_weight:
+        DD = result_dict["DDwpairs"]
+        RR = result_dict["RRwpairs"]
+    else:
+        DD = result_dict["DDnpairs"].astype(np.float64)
+        RR = result_dict["RRnpairs"]
+    tpcf = np.zeros((sbin, mubin), dtype=np.float64)
+    np.divide(DD - RR, RR, out=tpcf, where=RR != 0.0)
+
+    result_dict.update({
+        "sedges": sedges,
+        "muedges": muedges,
+        "sum_wd": sum_wd,
+        "sum_wr": None,
+        "sum_wd2": sum_wd2,
+        "sum_wr2": None,
+        "norm_d1d2": norm_d1d2,
+        "tpCF": tpcf,
+    })
     return result_dict
 
 def pair_counts_to_corrfunc(counts):

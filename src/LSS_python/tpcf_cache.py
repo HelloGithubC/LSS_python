@@ -117,7 +117,8 @@ def build_pair_metadata(pair_type, *, periodic, boxsize, sedges, mubin,
 
 def build_measurement_metadata(*, periodic, boxsize, sedges, mubin,
                                with_weight, ap=None, inputs=None,
-                               data_weights=None, random_weights=None):
+                               data_weights=None, random_weights=None,
+                               estimator="landy_szalay"):
     """Build the metadata dictionary stored in a final tpCF result."""
     if not isinstance(periodic, (bool, np.bool_)):
         raise ValueError("periodic must be boolean")
@@ -125,6 +126,8 @@ def build_measurement_metadata(*, periodic, boxsize, sedges, mubin,
     if not isinstance(with_weight, (bool, np.bool_)):
         raise ValueError("with_weight must be boolean")
     with_weight = bool(with_weight)
+    if not isinstance(estimator, str) or not estimator:
+        raise ValueError("estimator must be a non-empty string")
     box = _box_tuple(boxsize, required=False)
     inputs = {} if inputs is None else inputs
     if not isinstance(inputs, dict):
@@ -134,7 +137,7 @@ def build_measurement_metadata(*, periodic, boxsize, sedges, mubin,
         "periodic": periodic,
         "boxsize": box,
         "mark_periodic": True,
-        "estimator": "landy_szalay",
+        "estimator": estimator,
         "ap": _plain(ap),
         "binning": {
             "sedges": _edges_tuple(sedges),
@@ -454,6 +457,34 @@ def build_box_expected_metadata(args, sedges, *, only_run_rr=False):
             random_weights=context["random_weights"],
         )
     return expected, expected_tpcf, context
+
+
+def build_analytic_expected_metadata(args, sedges):
+    """Build expected metadata for the random-free analytic-RR Box CLI."""
+    data_dtype, _ = inspect_npy_info(args.data_filename)
+    if data_dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise ValueError("catalogs must contain float32 or float64 values")
+    data_identity = file_identity(args.data_filename, data_dtype)
+    data_weights, _ = box_weight_configs(args)
+    context = {
+        "ap": None,
+        "inputs": {"data": data_identity, "random": None},
+        "data_weights": data_weights,
+        "random_weights": None,
+    }
+    expected_dd = build_pair_metadata(
+        "DD", periodic=True, boxsize=args.boxsize, sedges=sedges,
+        mubin=args.mubin, with_weight=args.with_weight, ap=None,
+        inputs=context["inputs"], data_weights=data_weights,
+        random_weights=None,
+    )
+    expected_tpcf = build_measurement_metadata(
+        periodic=True, boxsize=args.boxsize, sedges=sedges, mubin=args.mubin,
+        with_weight=args.with_weight, ap=None, inputs=context["inputs"],
+        data_weights=data_weights, random_weights=None,
+        estimator="dd_rr_analytic",
+    )
+    return expected_dd, expected_tpcf, context
 
 
 def plan_pair_cache(pair_paths, expected_metadata, *, force, force_rr,
