@@ -2,7 +2,7 @@ import numpy as np
 from numba import njit
 
 from .base import Hz, DA, Hz_w0wa
-from .xismu import xismu
+from .xismu import xismu, xismu_analytic
 from .HI import cal_HI_factor
 
 
@@ -56,6 +56,50 @@ def tpcf_convert_main(xismu: xismu, omega_mf, w_f, omega_mm, w_m, redshift, conv
         omstd=omega_mf, wstd=w_f, omwrong=omega_mm, wwrong=w_m,
         redshift=redshift, wastd=wa_f, wawrong=wa_m,
         smin_mapping=smin_mapping, smax_mapping=smax_mapping,
+    )
+
+
+def tpcf_convert_main_analytic(xismu, omega_mf, w_f, omega_mm, w_m, redshift, convert_method="dense", assis_xismu=None, wa_f=0.0, wa_m=0.0, smin_mapping=3.0, smax_mapping=60.0, c_api=True, *, convert_algorithm="polygon") -> xismu_analytic:
+    """Convert an analytic-RR measurement with the exact target-grid RR.
+
+    Only the DD channel is mapped (area overlap on the dense route; the simple
+    route interpolates the dimensionless 1+xi = DD/RR_exact field on the
+    unchanged grid so no bin-volume Jacobian bias enters); the denominator is
+    the closed-form analytic RR evaluated on the target grid with the
+    AP-scaled periodic box, so the converted estimator matches a direct
+    wrong-cosmology measurement (``cal_MCF_box_ap_analytic``) up to re-binning
+    discretisation. The source must be a plain periodic measurement without AP
+    metadata. ``convert_algorithm`` selects polygon, adaptive Gauss8, or
+    analytic dense areas for the dense route.
+    """
+    from ._ap_dense import (ap_geometry, convert_xismu_analytic,
+                            convert_xismu_analytic_simple, normalize_background_inputs,
+                            validate_algorithm, validate_xismu_analytic)
+
+    validate_algorithm(convert_algorithm)
+    if convert_method not in ("dense", "simple"):
+        raise ValueError("convert_method must be 'simple' or 'dense'")
+    if convert_method == "dense":
+        if assis_xismu is None:
+            raise RuntimeError("Assis xismu is required for dense analytic conversion")
+        shape = validate_xismu_analytic(xismu, assis_xismu)
+        geometry = ap_geometry(redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m)
+        return convert_xismu_analytic(
+            xismu, geometry, *shape, smin_mapping, smax_mapping,
+            assis_xismu, c_api, convert_algorithm,
+            fiducial_values=(omega_mf, w_f, wa_f),
+            modify_values=(omega_mm, w_m, wa_m),
+        )
+
+    redshift, wa_f, wa_m = normalize_background_inputs(
+        redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m)
+    if xismu.sbin > 300 and xismu.mubin > 240:
+        raise RuntimeError(f"Simple conversion is not available for {xismu.sbin:d} sbins and {xismu.mubin:d} mubins")
+    geometry = ap_geometry(redshift, omega_mf, w_f, omega_mm, w_m, wa_f, wa_m)
+    return convert_xismu_analytic_simple(
+        xismu, geometry, smin_mapping, smax_mapping,
+        fiducial_values=(omega_mf, w_f, wa_f),
+        modify_values=(omega_mm, w_m, wa_m),
     )
 
 def ps_convert_main(ps_3d, omega_mf, w_f, omega_mm, w_m, redshift, boxsize, mesh_done_norm=True, device_id=-1, pybind=True, **kargs):

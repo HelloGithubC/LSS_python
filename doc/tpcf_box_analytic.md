@@ -171,6 +171,71 @@ mpiexec -n 4 python bin/cal_MCF_box_ap_analytic_mpi data.npy 2 \
   --tpcf_filename results/tpCF_analytic_ap_mpi.pkl --dd_filename results/DD_ap.pkl
 ```
 
+## Fast AP conversion
+
+`LSS_python.AP.tpcf_convert_main_analytic` converts a plain analytic
+measurement (source, measured in the fiducial frame) to a set of target
+cosmologies without re-counting pairs. Only the DD channel is mapped (dense
+area-overlap weights, or the simple route interpolating the dimensionless
+`1 + xi = DD / RR_exact` field on the unchanged grid); the denominator is the
+exact closed-form analytic RR on the target grid with the AP-scaled box
+`L_B = L_A * (alpha_perp, alpha_perp, alpha_parallel)`, so
+`xi' = M[DD] / RR_exact' - 1` matches a direct wrong-cosmology measurement
+(`cal_MCF_box_ap_analytic`) up to re-binning discretisation. This is the
+analytic counterpart of the Landy-Szalay `convert_tpcf` pipeline, which maps
+DD, DR and RR channels; the LS pipeline is unchanged.
+
+```python
+from LSS_python.AP import tpcf_convert_main_analytic
+
+converted = tpcf_convert_main_analytic(
+    source, 0.3, -1.0, 0.35, -1.0, 0.5,
+    "dense", assistant, smin_mapping=3.0, smax_mapping=60.0,
+)
+```
+
+Or batch-convert with MPI through `bin/convert_tpcf_analytic`:
+
+```sh
+mpiexec -n 4 python bin/convert_tpcf_analytic source.pkl assistant.pkl \
+  wrong_params.npy 0.3 -1.0 converted.pkl --redshift 0.5
+```
+
+- The source must be a plain periodic analytic result
+  (`measurement_metadata.ap` is `None`, three-axis `boxsize`,
+  `estimator == "dd_rr_analytic"`); AP-measured sources are rejected because
+  composed transforms are not supported.
+- Dense route: the assistant file is required and supplies the target grid
+  (same `smax`); source and assistant grids must be uniform in s over
+  `[0, smax]` and in mu over `[0, 1]`, matching the mapper's cell geometry.
+  `smax` must stay below half of the AP-scaled shortest box side.
+- Simple route: grid unchanged, `convert_method="simple"`; requires unit-width
+  s binning starting at 0 (legacy kernel convention) and `smin_mapping` /
+  `smax_mapping` such that inverse-mapped coordinates stay inside the source
+  grid (out-of-grid mappings are rejected before the kernel runs). The legacy
+  kernel point-interpolates its input without bin-volume scaling; the analytic
+  route therefore interpolates the dimensionless `DD / RR_exact` field on the
+  source grid and re-weights by the exact target-grid RR. Interpolating raw
+  counts would otherwise bias `1 + xi` by a `(s1 / s2)^2 * V_B / V_A` factor
+  (the LS route cancels that factor only because all three channels are
+  interpolated together). The legacy coordinate interpolation still leaves its
+  historical boundary and half-bin approximation, so dense remains the
+  preferred route for production conversions.
+- `smin_mapping` / `smax_mapping` keep the LS route's mapping-window
+  semantics: target cells overlapping the window use the AP geometry, other
+  cells use identity geometry.
+- Converted results are `xismu_analytic` objects with exact target-grid RR
+  counts, inherited `with_weight` channel and norm, target grid edges, and
+  updated `measurement_metadata`: `boxsize` is the target box and `ap` records
+  `fiducial_values` / `modify_values` (three-tuples with `wa` defaulting to
+  0.0), `redshift`, `boxsize_original` and `boxsize_transformed`.
+  `xismu_analytic.load` / `save` / `integrate_tpcf` work as for any analytic
+  product. The CLI mirrors `convert_tpcf` (both branches use the dense route;
+  2 vs 3 fiducial parameters chooses whether `wa` is passed).
+- Re-binning near `smax` is clipped at the source grid edge: the top target
+  bin loses pairs mapped from source separations above `smax`, so compare
+  against forward measurements on interior bins.
+
 ## Result dictionary and measurement metadata
 
 The output is a joblib-saved dictionary with the `cal_tpCF_from_pairs` layout
@@ -258,6 +323,7 @@ to `True`.
   `smax < min(boxsize) / 2` are mandatory.
 - `smax >= min(boxsize) / 2` is rejected; wrap-corrected analytic RR is out of
   scope.
-- `xismu_analytic` has no AP conversion pipeline (`convert_tpcf` integration);
-  AP measurement results are standalone measurements.
+- `xismu_analytic` has no conversion methods of its own; fast AP conversion is
+  provided separately by `tpcf_convert_main_analytic` / `bin/convert_tpcf_analytic`
+  for plain fiducial measurements only (AP-measured sources are rejected).
 - Existing `xismu.load` does not read these files because DR keys are absent.

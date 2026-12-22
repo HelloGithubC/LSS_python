@@ -1,0 +1,206 @@
+#!python -u
+
+"""Convert a set of analytic-RR correlation functions for one snap.
+
+All inputs are supplied via command-line arguments. ``wrong_params`` must be an
+``N×2`` or ``N×3`` .npy array whose column count matches the length of
+``fiducial_params``. The source and assistant files are analytic-RR result
+objects loaded with xismu_analytic; the converted estimator maps DD and uses
+the exact target-grid analytic RR.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+import joblib
+import numpy as np
+
+
+def _load_xismu_analytic(filename):
+    """Load an analytic-RR result object from a file."""
+    from LSS_python.xismu import xismu_analytic
+
+    return xismu_analytic.load(filename)
+
+
+def _format_cosmology(params):
+    """Return a precise, labeled representation of one cosmology point."""
+    labels = ("omega_m", "w0", "wa")
+    if len(params) not in (2, 3):
+        raise ValueError("A cosmology point must contain 2 or 3 parameters")
+    return ", ".join(
+        f"{label}={float(value)!r}"
+        for label, value in zip(labels, params)
+    )
+
+
+def _convert_snap(source_xismu, ass_xismu, fiducial_params, wrong_params, redshift,
+                  smax_mapping=60.0, verbose=False, start_index=0, rank=None):
+    """Run the analytic conversion for all rows in ``wrong_params``.
+
+    Errors are annotated with the exact cosmology point so failed AP mappings
+    can be reproduced directly from the input parameter array.
+    """
+    from LSS_python.AP import tpcf_convert_main_analytic
+    from tqdm import tqdm
+
+    it = tqdm(wrong_params, disable=not verbose)
+    results = []
+    for local_index, wrong in enumerate(it):
+        try:
+            if len(fiducial_params) == 2:
+                converted = tpcf_convert_main_analytic(
+                    source_xismu,
+                    fiducial_params[0],
+                    fiducial_params[1],
+                    wrong[0],
+                    wrong[1],
+                    redshift=redshift,
+                    assis_xismu=ass_xismu,
+                    smax_mapping=smax_mapping,
+                )
+            else:
+                converted = tpcf_convert_main_analytic(
+                    source_xismu,
+                    fiducial_params[0],
+                    fiducial_params[1],
+                    wrong[0],
+                    wrong[1],
+                    redshift=redshift,
+                    assis_xismu=ass_xismu,
+                    wa_f=fiducial_params[2],
+                    wa_m=wrong[2],
+                    smax_mapping=smax_mapping,
+                )
+        except (RuntimeError, ValueError) as exc:
+            rank_text = "" if rank is None else f", mpi_rank={rank}"
+            raise RuntimeError(
+                "TPCF analytic AP conversion failed for cosmology point "
+                f"(global_index={start_index + local_index}, "
+                f"local_index={local_index}{rank_text}): "
+                f"fiducial=({_format_cosmology(fiducial_params)}); "
+                f"target=({_format_cosmology(wrong)}); "
+                f"redshift={float(redshift):.17g}; original_error={exc}"
+            ) from exc
+        results.append(converted)
+    return results
+
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "xismu_source_filename",
+        help="Path to the source analytic xismu file (pickle/joblib).",
+    )
+    parser.add_argument(
+        "xismu_ass_filename",
+        help="Path to the assistant analytic xismu file (pickle/joblib).",
+    )
+    parser.add_argument(
+        "wrong_params",
+        help="Path to a .npy file of shape (N, 2) or (N, 3).",
+    )
+    parser.add_argument(
+        "fiducial_params", type=float, nargs="+",
+        help="Fiducial parameters: 2 values (Om, w) or 3 values (Om, w, wa).",
+    )
+    parser.add_argument(
+        "out_filename",
+        help="Output joblib file for the conversion results (a plain list).",
+    )
+    parser.add_argument(
+        "--redshift", type=float, required=True,
+        help="Redshift of the snap being converted.",
+    )
+    parser.add_argument(
+        "--smax-mapping", type=float, default=60.0,
+        help="Upper separation used by the AP mapping (default: 60).",
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true",
+        help="Show tqdm progress on rank 0 during conversion.",
+    )
+    parser.add_argument(
+        "--message-filename", default=None,
+        help="Optional joblib file to save fiducial_params and wrong_params.",
+    )
+
+    arguments = sys.argv[1:] if argv is None else argv
+    if not arguments:
+        parser.print_help()
+        return None
+    return parser.parse_args(arguments)
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+    if args is None:
+        return 0
+
+    fiducial_params = np.asarray(args.fiducial_params, dtype=float)
+    if fiducial_params.ndim != 1 or fiducial_params.size not in (2, 3):
+        raise ValueError("fiducial_params must contain 2 or 3 values")
+    if not 0.0 < args.smax_mapping <= 150.0:
+        raise ValueError("smax-mapping must lie in (0, 150]")
+
+    wrong_params = np.load(args.wrong_params)
+    if wrong_params.ndim == 1:
+        wrong_params = wrong_params.reshape(1, -1)
+    if wrong_params.ndim != 2 or wrong_params.shape[1] != fiducial_params.size:
+        raise ValueError(
+            f"wrong_params must have shape (N, {fiducial_params.size}); "
+            f"got {wrong_params.shape}"
+        )
+
+    source_xismu = _load_xismu_analytic(args.xismu_source_filename)
+    ass_xismu = _load_xismu_analytic(args.xismu_ass_filename)
+
+    from mpi4py import MPI
+
+    comm = MPI.COMM_WORLD
+    rank = comm.Get_rank()
+    nproc = comm.Get_size()
+
+    parameter_splits = np.array_split(wrong_params, nproc) if rank == 0 else None
+    local_params = comm.scatter(parameter_splits, root=0)
+    base_size, extra_items = divmod(len(wrong_params), nproc)
+    local_start_index = rank * base_size + min(rank, extra_items)
+
+    if rank == 0:
+        print(f"Converting {len(wrong_params)} analytic parameter sets (redshift={args.redshift})")
+
+    local_results = _convert_snap(
+        source_xismu,
+        ass_xismu,
+        fiducial_params,
+        local_params,
+        args.redshift,
+        smax_mapping=args.smax_mapping,
+        verbose=(rank == 0 and args.verbose),
+        start_index=local_start_index,
+        rank=rank,
+    )
+
+    gathered = comm.gather(local_results, root=0)
+    if rank == 0:
+        results = [item for part in gathered for item in part]
+        output_path = Path(args.out_filename)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(results, output_path)
+        print(f"Saved {len(wrong_params)} results to {output_path}")
+        if args.message_filename is not None:
+            message = {
+                "fiducial_params": fiducial_params,
+                "wrong_params": wrong_params,
+            }
+            message_path = Path(args.message_filename)
+            message_path.parent.mkdir(parents=True, exist_ok=True)
+            joblib.dump(message, message_path)
+            print(f"Saved message to {message_path}")
+    comm.Barrier()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
