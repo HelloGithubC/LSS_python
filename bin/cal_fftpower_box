@@ -87,7 +87,6 @@ def _warn_cache_mismatch(metadata, expected):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="cal_fftpower_box",
-        usage="Calculate FFTPower2D with LSS_python for simulation boxes",
         description="Compute a 2-D power spectrum from a plain NumPy particle array.",
     )
     parser.add_argument("data_filename", type=str, help="Path to a .npy file (N, columns) array")
@@ -108,8 +107,8 @@ def build_parser():
     )
     parser.add_argument("-dk", type=float, default=None, help="2-D wavenumber bin width (default: automatic)")
     parser.add_argument(
-        "--fftpower_filename", "--fftpower-filename", "-fftpower", default="./fftpower2d.pkl",
-        help="Output filename (default: ./fftpower2d.pkl; explicitly specify this for reproducible runs)",
+        "--fftpower_filename", "--fftpower-filename", "-fftpower",
+        help="Output spectrum path (required unless --only-run-mesh is set)",
     )
     parser.add_argument(
         "--mesh_dir", "--mesh-dir", "-mesh_dir", "-mesh", default=None,
@@ -144,14 +143,16 @@ def _validate_args(args, parser):
         parser.error("-dk must be positive")
     if args.force_mesh and args.mesh_dir is None:
         parser.error("--force-mesh requires --mesh_dir")
-    if args.only_run_mesh and args.mesh_dir is None:
+    if args.only_run_mesh and not args.mesh_dir:
         parser.error("--only-run-mesh requires --mesh_dir")
     if args.save_real_field and args.mesh_dir is None:
         parser.error("--save-real-field requires --mesh_dir")
     if args.force_mesh:
         args.force_power = True
-    if os.path.dirname(args.fftpower_filename) == "":
-        args.fftpower_filename = os.path.join(".", args.fftpower_filename)
+    if not args.only_run_mesh:
+        if not args.fftpower_filename:
+            parser.error("--fftpower-filename is required when computing a spectrum")
+        args.fftpower_filename = os.path.abspath(args.fftpower_filename)
 
 
 def main(argv=None):
@@ -164,7 +165,7 @@ def main(argv=None):
 
     is_norm = not args.not_norm
     mesh_dir = args.mesh_dir
-    power_exists = os.path.exists(args.fftpower_filename)
+    power_exists = not args.only_run_mesh and os.path.exists(args.fftpower_filename)
     if (
         not args.only_run_mesh
         and not args.force_power

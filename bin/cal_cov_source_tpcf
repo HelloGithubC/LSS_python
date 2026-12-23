@@ -7,10 +7,10 @@ using jackknife or subsampling on a periodic box.
 Usage examples
 --------------
 # Jackknife
-python cal_cov_source_tpcf data.npy random.npy 2500.0 10 jk -n 8 -v
+python cal_cov_source_tpcf data.npy random.npy 2500.0 10 jk -n 8 -v -rr rr.pkl -tpcf jk.pkl
 
 # Subsample with weight
-python cal_cov_source_tpcf data.npy random.npy 2500.0 10 subsample -ww -weipow 1.5 -v
+python cal_cov_source_tpcf data.npy random.npy 2500.0 10 subsample -ww -weipow 1.5 -v -rr rr_sub.pkl -tpcf sub.pkl
 """
 
 import argparse
@@ -68,10 +68,10 @@ def main():
                         help="Number of mu bins (default: 120)")
     parser.add_argument("--s_max", type=float, default=150.0,
                         help="Maximum s value in Mpc/h (default: 150.0)")
-    parser.add_argument("--rr_filename", "-rr", type=str, default="RR_temp.pkl",
-                        help="RR pkl file for caching (default: RR_temp.pkl)")
-    parser.add_argument("--tpcf_filename", "-tpcf", type=str, default="tpCF_temp.pkl",
-                        help="Output compact covariance sample file (default: tpCF_temp.pkl)")
+    parser.add_argument("--rr_filename", "-rr", type=str, required=True,
+                        help="RR pkl file for caching")
+    parser.add_argument("--tpcf_filename", "-tpcf", type=str, required=True,
+                        help="Output compact covariance sample file")
     parser.add_argument("--correction", choices=("none", "mohammad21"), default=None,
                         help="Jackknife cross-pair correction (default: none; jk only)")
     
@@ -96,7 +96,7 @@ def main():
         sys.exit(0)
 
     args = resolve_measurement_weights(parser.parse_args(), parser)
-    # The shared cache writer expects a directory even for the default filename.
+    # Resolve bare filenames for the shared cache writer.
     args.rr_filename = os.path.abspath(os.path.expanduser(args.rr_filename))
     if args.correction == "none":
         args.correction = None
