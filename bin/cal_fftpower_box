@@ -1,399 +1,276 @@
 #!/usr/bin/env python3
-"""
-FFT power spectrum calculator for simulation boxes.
-This script computes the power spectrum (P(k)) from particle data using FFT-based methods.
-It first meshes the particle distribution onto a grid, then computes the power spectrum
-from the Fourier-transformed density field.
+"""Calculate a 2-D FFT power spectrum for a simulation box."""
 
-Supports weighted particles and optional value fields. Can save intermediate mesh
-data for re-use and supports both 1D and 2D power spectrum calculations.
-"""
+import argparse
+import json
+import os
+import sys
+import warnings
 
 import numpy as np
+
+from LSS_python.fftpower import FFTPower2D
 from LSS_python.mesh import Mesh
-from LSS_python.fftpower import FFTPower, FFTPower2D
-import os, sys, warnings
-import argparse
 
-def read_data(filename, weight_key, value_key):
-    """
-    Load particle data from a .npy file.
 
-    Supports both structured arrays (with named fields) and plain arrays.
-    For structured arrays, positions are extracted from 'Pos' (or 'X', 'Y', 'Z'),
-    and weight/value fields are looked up by field name.
-    For plain arrays, weight_key and value_key act as boolean flags: when not None,
-    they enable the corresponding column (4th for weight, 5th for value).
+def read_data_main(filename, with_weight=False, with_value=False):
+    """Read a plain two-dimensional array from ``filename``.
 
-    When fields have different dtypes, the output is promoted to the highest
-    precision and a warning is issued.
-
-    Parameters
-    ----------
-    filename : str
-        Path to the .npy file containing particle data
-    weight_key : str or None
-        For structured arrays: field name for weights.
-        For plain arrays: if not None, enables 4th column as weight.
-        None means no weights.
-    value_key : str or None
-        For structured arrays: field name for values.
-        For plain arrays: if not None, enables the next column after weight as value.
-        None means no values.
-
-    Returns
-    -------
-    tuple
-        (data_array, use_weight, use_value)
-        - data_array : ndarray, shape (N, 3), (N, 4) or (N, 5)
-        - use_weight : bool, whether weight column is present
-        - use_value : bool, whether value column is present
-
-    Raises
-    ------
-    ValueError
-        If required fields/columns are missing or data format is invalid
+    The first three columns are particle positions.  If requested, the next
+    column is weight and the following column is value.  This deliberately
+    keeps the input format small and predictable.
     """
     source = np.load(filename)
+    if source.ndim != 2:
+        raise ValueError(f"Input array must be two-dimensional, got shape {source.shape}")
+    ncols = 3 + int(with_weight) + int(with_value)
+    if source.shape[1] < ncols:
+        raise ValueError(
+            f"Input array has {source.shape[1]} columns, but {ncols} are required "
+            "(3 positions" + (" + 1 weight" if with_weight else "")
+            + (" + 1 value" if with_value else "") + ")"
+        )
+    return np.asarray(source[:, :ncols]).copy(), bool(with_weight), bool(with_value)
 
-    # === Structured array path (has named fields) ===
-    if source.dtype.names is not None:
-        # Identify position columns
-        if "Pos" in source.dtype.names:
-            pos = source["Pos"]
-        elif ("X" in source.dtype.names and "Y" in source.dtype.names
-              and "Z" in source.dtype.names):
-            pos = np.stack([source["X"], source["Y"], source["Z"]], axis=1)
-        else:
-            raise ValueError(
-                "Structured array must contain 'Pos' or ('X', 'Y', 'Z') fields"
-            )
 
-        # Validate requested fields exist
-        if weight_key is not None and weight_key not in source.dtype.names:
-            raise ValueError(
-                f"weight_key '{weight_key}' not found in structured array fields"
-            )
-        if value_key is not None and value_key not in source.dtype.names:
-            raise ValueError(
-                f"value_key '{value_key}' not found in structured array fields"
-            )
+def read_data_yourself(*args, **kwargs):
+    raise NotImplementedError
 
-        use_weight = weight_key is not None
-        use_value = value_key is not None
 
-        # Determine output dtype; promote if mixed types
-        dtypes = [pos.dtype]
-        if use_weight:
-            dtypes.append(source[weight_key].dtype)
-        if use_value:
-            dtypes.append(source[value_key].dtype)
+# Keep one obvious replacement point for downstream users.
+read_data = read_data_main
 
-        final_dtype = np.result_type(*dtypes)
-        if final_dtype != pos.dtype:
-            warnings.warn(
-                f"Type mismatch: position dtype is {pos.dtype}, "
-                f"but weight/value fields have "
-                f"{', '.join(str(d) for d in dtypes[1:])}. "
-                f"Output array promoted to {final_dtype}."
-            )
 
-        # Assemble output array
-        ncols = 3 + (1 if use_weight else 0) + (1 if use_value else 0)
-        out = np.empty((source.shape[0], ncols), dtype=final_dtype)
-        out[:, :3] = pos
-        col = 3
-        if use_weight:
-            out[:, col] = source[weight_key]
-            col += 1
-        if use_value:
-            out[:, col] = source[value_key]
+def _metadata_path(mesh_dir):
+    return os.path.join(mesh_dir, "mesh_metadata.json")
 
-    # === Plain array path (no named fields) ===
-    else:
-        use_weight = weight_key is not None
-        use_value = value_key is not None
-        ncols = 3 + (1 if use_weight else 0) + (1 if use_value else 0)
 
-        if source.shape[1] < ncols:
-            raise ValueError(
-                f"Plain array has {source.shape[1]} columns, "
-                f"but {ncols} are needed (3 positions"
-                + (" + 1 weight" if use_weight else "")
-                + (" + 1 value" if use_value else "")
-                + ")"
-            )
+def _write_metadata(mesh_dir, metadata):
+    os.makedirs(mesh_dir, exist_ok=True)
+    with open(_metadata_path(mesh_dir), "w", encoding="utf-8") as stream:
+        json.dump(metadata, stream, indent=2, sort_keys=True)
 
-        out = source[:, :ncols].copy()
 
-    return out, use_weight, use_value
-    
-    
-def split_filename(filename):
-    """
-    Split a filename into directory, base name, and extension.
-    
-    Parameters
-    ----------
-    filename : str
-        Full path to the file
-        
-    Returns
-    -------
-    tuple
-        (directory, basename, extension) with trailing slash added to directory if non-empty
-    """
-    file_dir, file_name = os.path.split(filename)
-    if file_dir == "":
-        pass
-    else:
-        file_dir += "/"
-    file_name, file_ext = os.path.splitext(file_name)
-    return file_dir, file_name, file_ext
-        
-    
-# ============================================================================
-# Command-line argument parser
-# ============================================================================
-parser = argparse.ArgumentParser(
-    prog="cal_fftpower_box", 
-    usage="Calculate FFT power spectrum with LSS_python for simulation boxes",
-    description="Compute power spectrum from particle data using FFT-based methods"
-)
+def _read_metadata(mesh_dir):
+    filename = _metadata_path(mesh_dir)
+    if not os.path.exists(filename):
+        return None
+    try:
+        with open(filename, encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, json.JSONDecodeError) as exc:
+        warnings.warn(f"Unable to read mesh metadata ({exc}); trusting mesh cache.")
+        return None
 
-# Required positional arguments
-parser.add_argument("data_filename", 
-                   help="Path to .npy file containing particle data", 
-                   type=str)
-parser.add_argument("BoxSize", 
-                   type=float, 
-                   help="Box size of the simulation. If <=0, calculated from data")
-parser.add_argument("Nmesh", 
-                   type=int, 
-                   help="Number of mesh cells per dimension (grid resolution)")
-parser.add_argument("nthreads", 
-                   type=int, 
-                   help="Number of threads for parallel computation")
 
-# Data field options
-parser.add_argument("--weight_key", "-wei", 
-                   type=str, 
-                   default=None, 
-                   help="Key in data dict for particle weights (default: None)")
-parser.add_argument("--value_key", "-val", 
-                   type=str, 
-                   default=None, 
-                   help="Key in data dict for particle values (default: None)")
-parser.add_argument("--not_norm", "-nnorm", 
-                   action="store_true", 
-                   help="Disable density normalization when meshing (default: False, i.e. to normalize)")
+def _warn_cache_mismatch(metadata, expected):
+    if metadata is None:
+        warnings.warn("Mesh metadata is missing; trusting the existing mesh cache.")
+        return
+    mismatches = []
+    for key in ("data_filename", "with_weight", "with_value", "BoxSize", "Nmesh", "is_norm", "resampler"):
+        if key not in metadata or key not in expected:
+            continue
+        old, new = metadata[key], expected[key]
+        if key == "BoxSize" and float(new) <= 0:
+            continue
+        if key == "Nmesh":
+            old, new = int(old), int(new)
+        elif key == "BoxSize":
+            old, new = float(old), float(new)
+        if old != new:
+            mismatches.append(f"{key}: cache={old!r}, command line={new!r}")
+    if mismatches:
+        warnings.warn("Mesh cache parameters differ; trusting the cached mesh. " + "; ".join(mismatches))
 
-# Power spectrum binning parameters
-parser.add_argument("-kmin", 
-                   type=float, 
-                   default=0.1, 
-                   help="Minimum wavenumber k (default: 0.1)")
-parser.add_argument("-kmax", 
-                   type=float, 
-                   default=1.0, 
-                   help="Maximum wavenumber k (default: 1.0)")
-parser.add_argument("-dk", 
-                   type=float, 
-                   default=None, 
-                   help="Wavenumber bin width (default: None). Need to set when not using --use_FFTPower2D")
-parser.add_argument("-Nmu", 
-                   type=int, 
-                   default=30, 
-                   help="Number of mu bins for 2D power spectrum (default: 30)")
-parser.add_argument("-mode", 
-                   type=str, 
-                   default="1d", 
-                   choices=["1d", "2d"], 
-                   help="Power spectrum mode: '1d' (angle-averaged) or '2d' (default: '1d')")
 
-# Output file options
-parser.add_argument("--fftpower_filename", "-fftpower", 
-                   help="Output filename for power spectrum (default: auto-generated)", 
-                   default=None)
-parser.add_argument("--mesh_dir", "-mesh", 
-                   help="Directory to save/load mesh data (default: auto-generated)", 
-                   default=None)
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="cal_fftpower_box",
+        usage="Calculate FFTPower2D with LSS_python for simulation boxes",
+        description="Compute a 2-D power spectrum from a plain NumPy particle array.",
+    )
+    parser.add_argument("data_filename", type=str, help="Path to a .npy file (N, columns) array")
+    parser.add_argument("BoxSize", type=float, help="Box size; if <= 0, use ceil(max of first 3 columns)")
+    parser.add_argument("Nmesh", type=int, help="Number of mesh cells per dimension")
+    parser.add_argument("nthreads", type=int, help="Number of threads")
+    parser.add_argument(
+        "--with_weight", "--with-weight", "-ww", action="store_true",
+        help="Read column 4 as weight (default: disabled)",
+    )
+    parser.add_argument(
+        "--with_value", "--with-value", "-wv", action="store_true",
+        help="Read value after the position/weight columns (column 4 or 5)",
+    )
+    parser.add_argument(
+        "--not_norm", "--not-norm", "-nnorm", action="store_true",
+        help="Disable density normalization when meshing",
+    )
+    parser.add_argument("-dk", type=float, default=None, help="2-D wavenumber bin width (default: automatic)")
+    parser.add_argument(
+        "--fftpower_filename", "--fftpower-filename", "-fftpower", default="./fftpower2d.pkl",
+        help="Output filename (default: ./fftpower2d.pkl; explicitly specify this for reproducible runs)",
+    )
+    parser.add_argument(
+        "--mesh_dir", "--mesh-dir", "-mesh_dir", "-mesh", default=None,
+        help="Directory for mesh cache. If omitted, mesh is kept in memory only.",
+    )
+    parser.add_argument(
+        "--only_run_mesh", "--only-run-mesh", "-only_mesh", action="store_true",
+        help="Build/save mesh only; requires --mesh_dir",
+    )
+    parser.add_argument(
+        "--force-power", "--force_power", dest="force_power", action="store_true",
+        help="Recompute power spectrum even if the output exists",
+    )
+    parser.add_argument(
+        "--force_mesh", "--force-mesh", "-fmesh", action="store_true",
+        help="Force mesh reconstruction (requires --mesh_dir; also implies --force-power)",
+    )
+    parser.add_argument(
+        "--save-real-field", dest="save_real_field", action="store_true",
+        help="Save the real-space field in the mesh cache (requires --mesh_dir)",
+    )
+    parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
+    return parser
 
-# Execution mode flags
-parser.add_argument("--use_FFTPower2D", "-FFTPower2D", 
-                   action="store_true",
-                   help="Use FFTPower2D rather than FFTPower (default: False)")
-parser.add_argument("--only_run_mesh", "-only_mesh", 
-                   action="store_true", 
-                   help="Only compute the mesh, skip power spectrum calculation")
-parser.add_argument("-force", "-f", 
-                   action="store_true", 
-                   help="Force re-computation of power spectrum even if output exists")
-parser.add_argument("--force_mesh", "-fmesh", 
-                   action="store_true", 
-                   help="Force re-computation of mesh even if it exists")
 
-# Verbosity
-parser.add_argument("--verbose", "-v", 
-                   action="store_true", 
-                   help="Enable verbose output during computation")
+def _validate_args(args, parser):
+    if args.Nmesh <= 0:
+        parser.error("Nmesh must be positive")
+    if args.nthreads <= 0:
+        parser.error("nthreads must be positive")
+    if args.dk is not None and args.dk <= 0:
+        parser.error("-dk must be positive")
+    if args.force_mesh and args.mesh_dir is None:
+        parser.error("--force-mesh requires --mesh_dir")
+    if args.only_run_mesh and args.mesh_dir is None:
+        parser.error("--only-run-mesh requires --mesh_dir")
+    if args.save_real_field and args.mesh_dir is None:
+        parser.error("--save-real-field requires --mesh_dir")
+    if args.force_mesh:
+        args.force_power = True
+    if os.path.dirname(args.fftpower_filename) == "":
+        args.fftpower_filename = os.path.join(".", args.fftpower_filename)
 
-# ============================================================================
-# Parse command-line arguments
-# ============================================================================
-if len(sys.argv) == 1:
-    parser.print_help()
-    exit(0)
 
-argv = parser.parse_args()
+def main(argv=None):
+    parser = build_parser()
+    if argv is None and len(sys.argv) == 1:
+        parser.print_help()
+        return 0
+    args = parser.parse_args(argv)
+    _validate_args(args, parser)
 
-# Extract data filename components
-data_filename = argv.data_filename
-data_dir, data_name, data_ext = split_filename(data_filename)
+    is_norm = not args.not_norm
+    mesh_dir = args.mesh_dir
+    power_exists = os.path.exists(args.fftpower_filename)
+    if (
+        not args.only_run_mesh
+        and not args.force_power
+        and not args.force_mesh
+        and not args.save_real_field
+        and power_exists
+    ):
+        if args.verbose:
+            print(f"Power spectrum file {args.fftpower_filename} already exists. Use --force-power to recompute.")
+        return 0
 
-# Simulation parameters
-boxsize = argv.BoxSize
-Nmesh = argv.Nmesh
-nthreads = argv.nthreads
+    mesh = None
+    mesh_exists = bool(mesh_dir and os.path.exists(os.path.join(mesh_dir, "complex_field.npy")))
+    metadata = _read_metadata(mesh_dir) if mesh_exists else None
+    expected_metadata = {
+        "metadata_version": 1,
+        "data_filename": os.path.abspath(args.data_filename),
+        "with_weight": bool(args.with_weight),
+        "with_value": bool(args.with_value),
+        "BoxSize": float(args.BoxSize),
+        "Nmesh": int(args.Nmesh),
+        "is_norm": is_norm,
+        "resampler": "CIC",
+        "has_real_field": bool(args.save_real_field),
+    }
 
-# Data field configuration
-weight_key = argv.weight_key
-value_key = argv.value_key
-is_norm = not argv.not_norm
-
-# Power spectrum binning parameters
-use_FFTPower2D = argv.use_FFTPower2D
-kmin = argv.kmin
-kmin_str = f"{kmin:.1f}".replace(".", "dot")
-kmax = argv.kmax
-kmax_str = f"{kmax:.1f}".replace(".", "dot")
-dk = argv.dk
-Nmu = argv.Nmu
-mode = argv.mode
-
-# dk can be None (auto-determined) when using FFTPower2D
-dk_str = "_auto" if dk is None else f"{dk:.2f}".replace(".", "dot")
-
-# Generate mode string for filename
-if use_FFTPower2D:
-    mode_str = ""
-elif mode == "1d":
-    mode_str = "_1d"
-else:
-    mode_str = f"_Nmu{Nmu:d}"
-
-# Determine output filenames (auto-generate if not specified)
-fftpower_filename = argv.fftpower_filename
-if fftpower_filename is None:
-    if use_FFTPower2D:
-        fftpower_filename = data_dir + f"/fftpower-{data_name}-Nmesh{Nmesh:d}-dk{dk_str}{mode_str}.pkl"
-    else:
-        fftpower_filename = data_dir + f"/fftpower-{data_name}-Nmesh{Nmesh:d}-k{kmin_str}to{kmax_str}_dk{dk_str}{mode_str}.pkl"
-
-mesh_dir = argv.mesh_dir
-if mesh_dir is None:
-    mesh_dir = data_dir + f"/mesh-{data_name}-BoxSize{boxsize:.0f}_Nmesh{Nmesh:d}"
-
-# Execution flags
-only_run_mesh = argv.only_run_mesh
-force = argv.force
-force_mesh = argv.force_mesh
-verbose = argv.verbose
-
-# Warn about ignored parameters when using FFTPower2D
-if use_FFTPower2D and verbose:
-    print("WARNING: --use_FFTPower2D is enabled. kmin, kmax, Nmu, and mode are ignored.")
-    if dk is not None:
-        print(f"  dk={dk:.2f} is provided but will be determined automatically by FFTPower2D.")
-
-# Early exit: if not forcing anything and the final power spectrum already exists,
-# skip mesh loading entirely to avoid unnecessary I/O
-if not only_run_mesh and not force and not force_mesh and os.path.exists(fftpower_filename):
-    if verbose:
-        print(f"Power spectrum file {fftpower_filename} already exists. Use -force to re-compute.")
-    exit(0)
-
-# ============================================================================
-# Mesh creation or loading
-# ============================================================================
-# Check if mesh already exists and no re-computation is requested
-mesh_exists = os.path.exists(mesh_dir + "/complex_field.npy")
-if mesh_exists and not force_mesh:
-    if only_run_mesh:
-        # Only computing mesh but it already exists
-        print("Mesh already exists. Skip.")
-        exit(0)
-    else:
-        # Mesh exists, just load it (no need to read particle data)
-        if verbose:
-            print("Mesh exists. Now reading ...")
+    if mesh_exists and not args.force_mesh:
+        _warn_cache_mismatch(metadata, expected_metadata)
+        if args.only_run_mesh:
+            if args.verbose:
+                print("Mesh already exists. Skip.")
+            return 0
+        if args.verbose:
+            print(f"Loading mesh cache from {mesh_dir} ...")
         mesh = Mesh.load(mesh_dir, only_complex=True)
-        if verbose:
-            print("Mesh read done.")
-else:
-    # Mesh does not exist or forcing re-computation: need to read particle data
-    data, use_weight, use_value = read_data(data_filename, weight_key, value_key)
-    mesh = Mesh(Nmesh, boxsize)
-
-    # Extract optional weight and value fields from columns
-    if use_weight:
-        weights = data[:, 3]
+        if mesh.Nmesh is None or mesh.BoxSize is None:
+            parser.error("Mesh cache lacks Nmesh/BoxSize; rerun with --force-mesh")
+        if args.save_real_field and not os.path.exists(os.path.join(mesh_dir, "real_field.npy")):
+            parser.error("Cached mesh has no real field; rerun with --force-mesh --save-real-field")
+        mesh_nmesh_array = np.asarray(mesh.Nmesh)
+        cache_nmesh = int(mesh_nmesh_array.flat[0]) if np.all(mesh_nmesh_array == mesh_nmesh_array.flat[0]) else mesh.Nmesh
+        mesh_boxsize_array = np.asarray(mesh.BoxSize, dtype=float)
+        cache_boxsize = float(mesh_boxsize_array.flat[0]) if np.all(mesh_boxsize_array == mesh_boxsize_array.flat[0]) else mesh.BoxSize
+        if args.verbose:
+            print(f"Loaded mesh cache from {mesh_dir} (Nmesh={cache_nmesh}, BoxSize={cache_boxsize}).")
     else:
-        weights = None
-    if use_value:
-        values = data[:, 3 + (1 if use_weight else 0)]
-    else:
-        values = None
-
-    if verbose:
-        print("Now running mesh...")
-        print(f"Number of particles is {data.shape[0]:d}; Boxsize is {boxsize:.0f}; Nmesh is {Nmesh:d}.")
-        print(f"Use resampler CIC; Use weights: {use_weight}; Use values: {use_value}; Normalized: {is_norm}")
-        print(f"Use nthreads: {nthreads:d}")
-
-    # Mesh the particle distribution using Cloud-in-Cell (CIC) interpolation
-    mesh.to_mesh(data[:, :3], resampler="CIC", weights=weights, values=values,
-                 nthreads=nthreads, is_norm=is_norm, c_api=True)
-    # Perform FFT and apply compensation
-    mesh.r2c(compensated=True, nthreads=nthreads, c_api=True)
-
-    if verbose:
-        print(f"Mesh created. Now saving mesh to {mesh_dir}")
-    mesh.save(mesh_dir, mode="all")
-    if verbose:
-        print("Mesh saved.")
-
-# ============================================================================
-# Power spectrum calculation
-# ============================================================================
-if not only_run_mesh:
-    # Compute power spectrum from the mesh
-    if not os.path.exists(fftpower_filename) or force:
-        if use_FFTPower2D:
-            fftpower = FFTPower2D(Nmesh, boxsize)
-            if verbose:
-                print("Now running FFTPower2D...")
-                print(f"Use nthreads: {nthreads:d}")
-                print(f"dk is determined automatically (kmin, kmax, Nmu are ignored).")
-            
-            # Compute 2D power spectrum from the meshed density field
-            fftpower.cal_ps_2d_from_mesh(mesh, nthreads=nthreads, dk=dk)
+        if args.verbose:
+            print(f"Reading data from {args.data_filename} "
+                  f"(with_weight={bool(args.with_weight)}, with_value={bool(args.with_value)}) ...")
+        data, use_weight, use_value = read_data(args.data_filename, args.with_weight, args.with_value)
+        if args.verbose:
+            print(f"Read data from {args.data_filename}: shape={data.shape}, "
+                  f"with_weight={use_weight}, with_value={use_value}.")
+        boxsize = float(args.BoxSize)
+        if boxsize <= 0:
+            if data.shape[0] == 0:
+                parser.error("Cannot infer BoxSize from an empty input array")
+            boxsize = float(np.ceil(np.max(data[:, :3])))
+            if boxsize <= 0:
+                parser.error("Inferred BoxSize must be positive")
+        mesh = Mesh(args.Nmesh, boxsize)
+        if use_weight and use_value:
+            # Mesh deposition uses the product of these two fields.
+            weights = None
+            values = data[:, 3] * data[:, 4]
         else:
-            fftpower = FFTPower(Nmesh, boxsize)
-            if verbose:
-                print("Now running fftpower...")
-                print(f"kmin is {kmin:.1f}; kmax is {kmax:.1f}; dk is {dk:.2f}; Nmu is {Nmu:d}; mode is {mode}")
-                print(f"Use nthreads: {nthreads:d}")
-            
-            # Compute power spectrum from the meshed density field
-            power = fftpower.cal_ps_from_mesh(mesh, kmin, kmax, dk, Nmu, 
-                                              mode=mode, nthreads=nthreads, 
-                                              c_api=True, compensated=True)
-        
-        # Save power spectrum result
-        fftpower.save(fftpower_filename)
-        if verbose:
-            print(f"fftpower saved to {fftpower_filename}")
-    else:
-        if verbose:
-            print(f"Power spectrum file {fftpower_filename} already exists. Use -force to re-compute.")
+            weights = data[:, 3] if use_weight else None
+            values = data[:, 3] if use_value else None
+        if args.verbose:
+            print(f"Meshing {data.shape[0]} particles (BoxSize={boxsize}, Nmesh={args.Nmesh}).")
+        mesh.to_mesh(
+            data[:, :3], resampler="CIC", weights=weights, values=values,
+            nthreads=args.nthreads, is_norm=is_norm, c_api=True,
+        )
+        mesh.r2c(compensated=True, nthreads=args.nthreads, c_api=True)
+        if mesh_dir:
+            mesh.save(mesh_dir, mode="all" if args.save_real_field else "complex")
+            expected_metadata.update({
+                "BoxSize": boxsize,
+                "N": int(data.shape[0]),
+                "has_real_field": bool(args.save_real_field),
+            })
+            _write_metadata(mesh_dir, expected_metadata)
+            if args.verbose:
+                print(f"Mesh saved to {mesh_dir}.")
+        if args.only_run_mesh:
+            return 0
+
+    if args.only_run_mesh:
+        return 0
+    if power_exists and not args.force_power:
+        if args.verbose:
+            print(f"Power spectrum file {args.fftpower_filename} already exists. Use --force-power to recompute.")
+        return 0
+
+    nmesh_for_power = mesh.Nmesh
+    boxsize_for_power = mesh.BoxSize
+    fftpower = FFTPower2D(nmesh_for_power, boxsize_for_power)
+    if args.verbose:
+        print(f"Running FFTPower2D (dk={args.dk if args.dk is not None else 'auto'}).")
+    fftpower.cal_ps_2d_from_mesh(mesh, nthreads=args.nthreads, dk=args.dk)
+    fftpower.save(args.fftpower_filename)
+    if args.verbose:
+        print(f"Power spectrum saved to {args.fftpower_filename}.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
