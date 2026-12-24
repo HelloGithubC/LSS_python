@@ -9,6 +9,8 @@ description = "A package to deal with some problems about Large Scale Structure.
 authors = [
     {name = "Liang Xiao", email = "xiaoliangms@outlook.com"},
 ]
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 
 # 这里是基础依赖
 dependencies = [
